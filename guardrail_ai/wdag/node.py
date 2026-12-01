@@ -15,6 +15,7 @@ class Node:
         self.owner = owner
 
         self.status: str = "green"
+        self.local_status = "green"
         self.metrics: Dict[str, Dict] = {}
 
         self.upstream: List["Node"] = []
@@ -48,11 +49,12 @@ class Node:
             raise ValueError(f"Invalid status: {new_status}")
 
     # Hysteresis: avoid immediate flip from critical → green
-        if self.status == "critical" and new_status == "green":
+        if self.local_status == "critical" and new_status == "green":
            if len(self.status_history) < 1 or self.status_history[-1] != "green":
                self.status_history.append("green")
                return  # wait for confirmation
 
+        self.local_status = new_status
         self.status = new_status
         self.status_history.append(new_status)
     # -----------------------------
@@ -78,6 +80,8 @@ class Node:
     # -----------------------------
     def reset(self) -> None:
         self.status = "green"
+        self.local_status = "green"
+        self.status_history.clear()
         self.metrics = {}
 
     # -----------------------------

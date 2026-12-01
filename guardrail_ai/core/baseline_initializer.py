@@ -1,6 +1,7 @@
 from typing import Dict, Any
 import pandas as pd
 import numpy as np
+from guardrail_ai.metrics.fairness import GiniCoefficient
 
 
 class BaselineInitializer:
@@ -24,9 +25,12 @@ class BaselineInitializer:
         # Gini baseline
         # -----------------------------
         preds = self.df[prediction_col].values
+        # Match registration's 100-row reference windows and short-window policy.
+        windows = (preds[i * 100:(i + 1) * 100] for i in range(max(1, len(preds) // 100)))
+        scores = [GiniCoefficient.compute(w) for w in windows if len(w) >= 10]
         baseline_summary["gini"] = {
-            "mean": float(np.mean(preds)),
-            "std": float(np.std(preds)),
+            "mean": float(np.mean(scores)) if scores else 0.5,
+            "std": float(np.std(scores)) if len(scores) > 1 else (0.01 if scores else 0.1),
         }
 
         # -----------------------------

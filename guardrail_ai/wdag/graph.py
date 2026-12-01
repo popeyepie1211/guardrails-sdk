@@ -72,17 +72,16 @@ class WDAG:
     # -----------------------------
     def propagate_impact(self, node: Node) -> None:
 
+        # Recompute inherited alerts; never write them into local observations.
+        inherited = {parent.status for parent in node.upstream
+                     if self.weights.get((parent.name, node.name), 1.0) >= 0.5}
+        node.status = node.local_status
+        if node.status not in {"locked", "grey"}:
+            if "critical" in inherited:
+                node.status = "critical"
+            elif "warning" in inherited and node.status != "critical":
+                node.status = "warning"
         for child in node.downstream:
-
-            weight = self.weights.get((node.name, child.name), 1.0)
-
-        # simple blast logic
-            if node.status == "critical" and weight >= 0.5:
-               child.update_status("critical")
-            elif node.status == "warning" and weight >= 0.5:
-               child.update_status("warning")
-
-        # continue propagation
             self.propagate_impact(child)
     
     

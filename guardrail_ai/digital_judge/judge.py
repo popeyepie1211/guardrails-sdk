@@ -1,3 +1,5 @@
+from math import isfinite
+from numbers import Real
 from typing import Any, Dict, List, Optional, Tuple
 
 from guardrail_ai.digital_judge.models import (
@@ -58,7 +60,8 @@ class DigitalJudge:
         metric_status = self._extract_metric_status(governance_result)
         wdag_status = governance_result.get("wdag_status", {}) or {}
 
-        diagnosis_result = self._diagnose(metric_status, wdag_status)
+        findings = self._diagnose(metric_status, wdag_status)
+        diagnosis_result = findings[0]
         severity = self._assess_severity(
             diagnosis=diagnosis_result.diagnosis,
             confidence=diagnosis_result.confidence,
@@ -84,6 +87,7 @@ class DigitalJudge:
         )
 
         return JudgeDecision(
+            findings=findings,
             diagnosis=diagnosis_result.diagnosis,
             severity=severity,
             confidence=diagnosis_result.confidence,
@@ -99,7 +103,7 @@ class DigitalJudge:
         self,
         metric_status: Dict[str, str],
         wdag_status: Dict[str, Any],
-    ) -> DiagnosisResult:
+    ) -> List[DiagnosisResult]:
         psi = self._signal_weight(metric_status, "psi")
         ood = self._signal_weight(metric_status, "ood_score")
         linf = self._signal_weight(metric_status, "linf")
@@ -147,7 +151,7 @@ class DigitalJudge:
                 ],
             ))
 
-        if ood >= 0.65 and psi < 0.65:
+        if ood >= 0.65 and metric_status.get("psi") in {"normal", "green", "healthy"}:
             candidates.append(DiagnosisResult(
                 diagnosis=Diagnosis.ADVERSARIAL_PROBE,
                 confidence=self._confidence([ood, max(0.35, 1 - psi)]),
@@ -163,7 +167,7 @@ class DigitalJudge:
                 ],
             ))
 
-        if fairness >= 0.65 and psi < 0.65:
+        if fairness >= 0.65 and metric_status.get("psi") in {"normal", "green", "healthy"}:
             candidates.append(DiagnosisResult(
                 diagnosis=Diagnosis.MODEL_BIAS,
                 confidence=self._confidence([fairness, max(0.35, 1 - psi)]),
@@ -224,32 +228,30 @@ class DigitalJudge:
 
         
 
-        if not candidates:
-            evidence = []
-            if warning_nodes:
-                evidence.append(EvidenceItem(
-                    signal="wdag_status",
-                    status="warning",
-                    detail=f"{warning_nodes} WDAG nodes are warning but no dominant diagnosis was identified.",
-                    source="WDAG",
-                    strength=0.5,
-                ))
-            else:
-                evidence.append(EvidenceItem(
-                    signal="overall",
-                    status="normal",
-                    detail="No critical governance pattern was detected from Part A outputs.",
-                    source="DigitalJudge",
-                    strength=1.0,
-                ))
+        healthy = {"normal", "green", "healthy"}
+        unavailable = [EvidenceItem(name, status, f"{name}: {status}.", "Part A", 0.0)
+                       for name, status in metric_status.items()
+                       if status not in healthy | {"warning", "critical"}]
+        if candidates:
+            if unavailable:
+                candidates = [DiagnosisResult(f.diagnosis, f.confidence, f.evidence + unavailable)
+                              for f in candidates]
+            return sorted(candidates, key=lambda item: item.confidence, reverse=True)
 
-            return DiagnosisResult(
-                diagnosis=Diagnosis.NORMAL,
-                confidence=0.9,
-                evidence=evidence,
-            )
-
-        return max(candidates, key=lambda item: item.confidence)
+        considered = [status for key, status in metric_status.items()
+                      if not (key in {"transparency", "shap_importance"} and status == "unavailable")]
+        incomplete = (not considered or critical_nodes or warning_nodes
+                      or any(status not in healthy for status in considered))
+        if incomplete:
+            details = ", ".join(f"{name}={status}" for name, status in metric_status.items()
+                                if status not in healthy)
+            reason = details or ("Unresolved WDAG alert." if critical_nodes or warning_nodes
+                                 else "No evaluated metrics were provided.")
+            return [DiagnosisResult(Diagnosis.INCONCLUSIVE, 0.0, [
+                EvidenceItem("assessment", "inconclusive", reason, "DigitalJudge", 0.0)])]
+        return [DiagnosisResult(Diagnosis.NORMAL, 0.9, [
+            EvidenceItem("overall", "normal", "Evaluated metric statuses are normal.", "DigitalJudge"),
+            *unavailable])]
 
     def _assess_severity(
         self,
@@ -259,6 +261,7 @@ class DigitalJudge:
         evidence: List[EvidenceItem],
     ) -> Severity:
         base = {
+            Diagnosis.INCONCLUSIVE: Severity.INFO,
             Diagnosis.NORMAL: Severity.INFO,
             Diagnosis.SYSTEMIC_DATA_DRIFT: Severity.HIGH,
             Diagnosis.ADVERSARIAL_PROBE: Severity.HIGH,
@@ -279,7 +282,8 @@ class DigitalJudge:
         if any(item.status == "critical" for item in evidence):
             index = max(index, SEVERITY_ORDER.index(Severity.HIGH))
 
-        index += DOMAIN_SEVERITY_BUMP.get(domain, 0)
+        if diagnosis not in {Diagnosis.NORMAL, Diagnosis.INCONCLUSIVE}:
+            index += DOMAIN_SEVERITY_BUMP.get(domain, 0)
         index = min(index, len(SEVERITY_ORDER) - 1)
 
         return SEVERITY_ORDER[index]
@@ -301,10 +305,12 @@ class DigitalJudge:
             Diagnosis.SDK_FAILURE: "Platform / SDK Operations Team",
             Diagnosis.SYSTEM_INSTABILITY: "ML Platform Incident Team",
             Diagnosis.MODEL_PERFORMANCE_ANOMALY: "Model Owner / ML Operations Team",
+            Diagnosis.INCONCLUSIVE: "Model Owner",
             Diagnosis.NORMAL: "Model Owner",
         }[diagnosis]
 
         action_map: Dict[Diagnosis, Tuple[GovernanceAction, List[GovernanceAction]]] = {
+            Diagnosis.INCONCLUSIVE: (GovernanceAction.HUMAN_GOVERNANCE_REVIEW, []),
             Diagnosis.NORMAL: (
                 GovernanceAction.NO_ACTION,
                 [],
@@ -426,6 +432,9 @@ class DigitalJudge:
         diagnosis_text = diagnosis.value.replace("_", " ").title()
         action_text = recommendation.primary_action.value.replace("_", " ").lower()
 
+        if diagnosis == Diagnosis.INCONCLUSIVE:
+            return f"The available evidence for {model_name} is inconclusive. Human review is recommended."
+
         if diagnosis == Diagnosis.NORMAL:
             return (
                 f"The Digital Judge determined that {model_name} is operating within expected "
@@ -462,18 +471,27 @@ class DigitalJudge:
     def _extract_metric_status(self, governance_result: Dict[str, Any]) -> Dict[str, str]:
         metric_status: Dict[str, str] = {}
 
-        for source_key in ("threshold_results", "metrics"):
+        monitored = {"psi", "ood_score", "linf", "statistical_parity", "fairness",
+                     "privacy_score", "shap_importance", "transparency", "gini"}
+        for source_key in ("metrics", "threshold_results"):
             source = governance_result.get(source_key, {}) or {}
             for metric_name, value in source.items():
-                status = self._status_from_value(value)
-                if status is not None:
-                    metric_status[metric_name] = status
+                if metric_name in monitored:
+                    metric_status[metric_name] = self._status_from_value(value) or "unavailable"
 
+        for source_key in ("metrics", "threshold_results"):
+            shap = (governance_result.get(source_key) or {}).get("shap_status")
+            if isinstance(shap, dict) and shap.get("available") is False:
+                metric_status["shap_importance"] = "unavailable"
         return metric_status
 
     def _status_from_value(self, value: Any) -> Optional[str]:
         if isinstance(value, dict):
             status = value.get("status")
+            if "value" in value and status not in {"unavailable", "no_baseline"}:
+                number = value["value"]
+                if isinstance(number, bool) or not isinstance(number, Real) or not isfinite(number):
+                    return "unavailable"
             if isinstance(status, str):
                 return status.lower()
 

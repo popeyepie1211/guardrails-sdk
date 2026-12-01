@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional, Union
 from uuid import uuid4
 
 from guardrail_ai.digital_judge.models import JudgeDecision
+from guardrail_ai.config import METRIC_DIRECTIONS
 
 
 METRIC_LABELS = {
@@ -28,16 +29,6 @@ METRIC_CATEGORIES = {
     "transparency": "Transparency",
 }
 
-METRIC_DIRECTIONS = {
-    "statistical_parity": "upper",
-    "gini": "upper",
-    "psi": "upper",
-    "linf": "lower",
-    "ood_score": "upper",
-    "privacy_score": "upper",
-    "shap_importance": "upper",
-    "transparency": "upper",
-}
 
 
 class GovernanceReportBuilder:
@@ -195,6 +186,8 @@ class GovernanceReportBuilder:
         return f"DJ-{generated_at.strftime('%Y%m%d-%H%M%S')}-{uuid4().hex[:6].upper()}"
 
     def _governance_health(self, decision: Dict[str, Any]) -> str:
+        if decision.get("diagnosis") == "INCONCLUSIVE":
+            return "UNKNOWN"
         severity = decision.get("severity", "INFO")
 
         if severity == "CRITICAL":

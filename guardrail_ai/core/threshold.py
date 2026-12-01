@@ -96,7 +96,9 @@ class ThresholdEvaluator:
                      )
 
            if status in ["warning", "critical"]:
-                if value > mean + (k * 3 * std):   # extreme deviation
+                deviation = {"upper": value - mean, "lower": mean - value,
+                             "two-sided": abs(value - mean)}[direction]
+                if deviation > k * 3 * std:
                     status = "critical"
 
                 elif failures < persistence_required:

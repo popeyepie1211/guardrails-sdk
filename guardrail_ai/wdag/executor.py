@@ -40,15 +40,15 @@ class WDAGExecutor:
             status_map = {
             "normal": "green",
             "warning": "warning",
+            "unavailable": "grey",
             "critical": "critical"
 }
             node.update_status(status_map.get(overall_status, "green"))
 
             # -----------------------------
-            # If critical → propagate
+            # Reconcile inherited alerts on both degradation and recovery.
             # -----------------------------
-            if overall_status == "critical":
-                self.graph.propagate_impact(node)
+            self.graph.propagate_impact(node)
             
             return {
                 "node": node_name,

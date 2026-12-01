@@ -6,6 +6,7 @@ Ensures baseline structure and incoming batch data integrity.
 """
 
 
+from math import isfinite
 from typing import Dict, List, Optional, Any
 import pandas as pd
 
@@ -88,6 +89,9 @@ class Validator:
                 raise BaselineValidationError(
                     f"Std for '{metric}' must be numeric."
                 )
+
+            if not isfinite(mean) or not isfinite(std):
+                raise BaselineValidationError(f"Baseline statistics for '{metric}' must be finite.")
 
             if std < 0:
                 raise BaselineValidationError(

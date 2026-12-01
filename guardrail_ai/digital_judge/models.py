@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 
 
 class Diagnosis(str, Enum):
+    INCONCLUSIVE = "INCONCLUSIVE"
     NORMAL = "NORMAL"
     SYSTEMIC_DATA_DRIFT = "SYSTEMIC_DATA_DRIFT"
     ADVERSARIAL_PROBE = "ADVERSARIAL_PROBE"
@@ -108,6 +109,7 @@ class JudgeDecision:
     recommendation: Recommendation
     verdict: str
     domain: str
+    findings: List[DiagnosisResult] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -120,4 +122,6 @@ class JudgeDecision:
             "recommendation": self.recommendation.to_dict(),
             "verdict": self.verdict,
             "domain": self.domain,
+            "findings": [{"diagnosis": f.diagnosis.value, "confidence": f.confidence,
+                          "evidence": [e.to_dict() for e in f.evidence]} for f in self.findings],
         }

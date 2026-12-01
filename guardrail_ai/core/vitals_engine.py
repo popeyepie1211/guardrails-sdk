@@ -14,6 +14,7 @@ from typing import Dict, Any
 import pandas as pd
 import numpy as np
 from guardrail_ai import metrics
+from guardrail_ai.config import METRIC_DIRECTIONS
 from guardrail_ai.core.persistence import PersistenceManager
 from guardrail_ai.core.validator import Validator
 from guardrail_ai.core.threshold import ThresholdEvaluator
@@ -30,15 +31,7 @@ class VitalsEngine:
     Core orchestration engine for computing and evaluating model vitals.
     """
 
-    METRIC_DIRECTIONS = {
-        "statistical_parity": "upper",
-        "gini": "upper",
-        "psi": "upper",
-        "linf": "upper",
-        "ood_score": "upper",
-        "privacy_score": "upper",
-        "shap_importance": "upper",
-    }
+    METRIC_DIRECTIONS = METRIC_DIRECTIONS
 
     def __init__(self, baseline: Dict[str, Any], metadata: Dict[str, Any]) -> None:
         """
@@ -170,10 +163,10 @@ class VitalsEngine:
                continue
 
         # Graceful failure for missing valid baseline data
-            if value is None:
+            if value is None or not np.isfinite(value):
                 evaluated[metric_name] = {
                 "value": None,
-                "status": "no_baseline"
+                "status": "unavailable"
             }
                 continue
 
@@ -214,6 +207,8 @@ class VitalsEngine:
               result["status"]
 )        
        
+        if not any(item["status"] in {"normal", "warning", "critical"} for item in evaluated.values()):
+            overall_status = "unavailable"
         return {
         "metrics": evaluated,
         "overall_status": overall_status,
@@ -253,22 +248,23 @@ class VitalsEngine:
     # -----------------------------
     # Fairness (Optional)
     # -----------------------------
+        preds = df[self.metadata["prediction_column"]].to_numpy(dtype=float)
+        valid_predictions = len(preds) >= 2 and np.isfinite(preds).all()
         if self.fairness_enabled:
             metrics["statistical_parity"] = StatisticalParity.compute(
             df=df,
             prediction_column=self.metadata["prediction_column"],
             protected_attributes=self.metadata["protected_attributes"],
-        )
+        ) if valid_predictions else None
 
     # -----------------------------
     # Predictions
     # -----------------------------
-        preds = df[self.metadata["prediction_column"]].values
 
     # -----------------------------
     # Gini
     # -----------------------------
-        metrics["gini"] = GiniCoefficient.compute(preds)
+        metrics["gini"] = GiniCoefficient.compute(preds) if valid_predictions else None
 
     # -----------------------------
     # Privacy
@@ -276,7 +272,7 @@ class VitalsEngine:
         metrics["privacy_score"] = PrivacyScore.compute(
         df,
         self.metadata["quasi_identifier_columns"]
-    )
+    ) if len(df) >= 2 else None
 
     # -----------------------------
     # PSI (numerical features)
@@ -289,73 +285,32 @@ class VitalsEngine:
             else {}
         )
 
-        for col in self.metadata["numerical_features"]:
-            actual = pd.to_numeric(df[col], errors="coerce").dropna().values
-
-            expected = numerical_distributions.get(col)
-            if expected is not None:
-               expected = pd.to_numeric(pd.Series(expected), errors="coerce").dropna().values
-            
-            if expected is None or len(expected) == 0:
-                continue
-
-            if len(actual) == 0:
-                continue
-            psi_col = PSI.compute_psi(expected, actual)
-            psi_values.append(psi_col)
-            
-        metrics["psi"] = float(np.mean(psi_values)) if psi_values else None
-        
-    # -----------------------------
-    # Security: L∞
-    # -----------------------------
         linf_values = []
-
-        for col in self.metadata["numerical_features"]:
-            actual = pd.to_numeric(df[col], errors="coerce").dropna().values
-
-            expected = numerical_distributions.get(col)
-            if expected is not None:
-               expected = pd.to_numeric(pd.Series(expected), errors="coerce").dropna().values
-            
-            if expected is None or len(expected) == 0:
-                continue
-                
-            if len(actual) == 0:
-                continue
-            std = np.std(expected) + 1e-6
-            linf = np.max(np.abs(actual - np.mean(expected))) / std
-            linf_values.append(linf)
-
-        metrics["linf"] = float(np.mean(linf_values)) if linf_values else None
-
-
-        # -----------------------------
-        # OOD Score
-        # -----------------------------
         ood_values = []
 
         for col in self.metadata["numerical_features"]:
-            actual = pd.to_numeric(df[col], errors="coerce").dropna().values
-
             expected = numerical_distributions.get(col)
-            if expected is not None:
-                expected = pd.to_numeric(pd.Series(expected), errors="coerce").dropna().values
-
-            if expected is None or len(expected) == 0:
+            if expected is None:
+                continue
+            actual = df[col].to_numpy(dtype=float, na_value=np.nan)
+            expected = pd.to_numeric(pd.Series(expected), errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            actual = actual[np.isfinite(actual)]
+            expected = expected[np.isfinite(expected)]
+            if min(actual.size, expected.size) < 2:
                 continue
 
-            if len(actual) == 0:
-                continue
-
+            psi_values.append(PSI.compute_psi(expected, actual))
             mean = np.mean(expected)
             std = np.std(expected) + 1e-6
 
             z_scores = np.abs((actual - mean) / std)
+            linf_values.append(np.max(z_scores))
             ood_ratio = np.mean(z_scores > 3)  # % outliers
 
             ood_values.append(ood_ratio)
 
+        metrics["psi"] = float(np.mean(psi_values)) if psi_values else None
+        metrics["linf"] = float(np.mean(linf_values)) if linf_values else None
         metrics["ood_score"] = float(np.mean(ood_values)) if ood_values else None
 
     # -----------------------------
@@ -363,9 +318,13 @@ class VitalsEngine:
     # -----------------------------
         shap_values = self.metadata.get("shap_values")
 
+        metrics["shap_importance"] = None
         if shap_values is not None:
-            metrics["shap_importance"] = SHAPExplainability.compute(shap_values)
-        else:
-            metrics["shap_importance"] = 0.0
+            try:
+                values = np.asarray(shap_values, dtype=float)
+            except (TypeError, ValueError):
+                values = None
+            if values is not None and values.ndim in (1, 2) and values.size and np.isfinite(values).all():
+                metrics["shap_importance"] = SHAPExplainability.compute(values)
 
         return metrics
