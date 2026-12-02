@@ -41,3 +41,12 @@ DOMAIN_CONFIG = {
 # Logging
 # -----------------------------
 LOG_LEVEL = "INFO"
+METRIC_DIRECTIONS = {
+    "statistical_parity": "upper",
+    "gini": "upper",
+    "psi": "upper",
+    "linf": "upper",
+    "ood_score": "upper",
+    "privacy_score": "lower",
+    "shap_importance": "two-sided",
+}

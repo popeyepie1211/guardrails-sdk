@@ -110,6 +110,7 @@ class JudgeDecision:
     recommendation: Recommendation
     verdict: str
     domain: str
+    findings: List[DiagnosisResult] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -123,4 +124,12 @@ class JudgeDecision:
             "recommendation": self.recommendation.to_dict(),
             "verdict": self.verdict,
             "domain": self.domain,
+            "findings": [
+                {
+                    "diagnosis": finding.diagnosis.value,
+                    "confidence": finding.confidence,
+                    "evidence": [item.to_dict() for item in finding.evidence],
+                }
+                for finding in self.findings
+            ],
         }

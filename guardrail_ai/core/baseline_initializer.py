@@ -1,6 +1,7 @@
 from typing import Dict, Any
 import pandas as pd
 import numpy as np
+from guardrail_ai.metrics.fairness import GiniCoefficient
 
 
 class BaselineInitializer:
@@ -23,11 +24,19 @@ class BaselineInitializer:
         # -----------------------------
         # Gini baseline
         # -----------------------------
-        preds = self.df[prediction_col].values
-        baseline_summary["gini"] = {
-            "mean": float(np.mean(preds)),
-            "std": float(np.std(preds)),
-        }
+        preds = pd.to_numeric(self.df[prediction_col], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+        # Match registration's 100-row reference windows and short-window policy.
+        windows = (preds[start:start + 100] for start in range(0, len(preds), 100))
+        finite_predictions = np.isfinite(preds).all()
+        scores = [GiniCoefficient.compute(window) for window in windows if len(window) >= 10] if finite_predictions else []
+        baseline_summary["gini"] = (
+            {"mean": float(np.mean(scores)), "std": float(np.std(scores))}
+            if scores else {
+                "mean": None, "std": None, "status": "unavailable",
+                "reason": ("No historical window contains at least 10 predictions." if finite_predictions
+                           else "Historical predictions must be finite numbers."),
+            }
+        )
 
         # -----------------------------
         # PSI baseline (store distributions)

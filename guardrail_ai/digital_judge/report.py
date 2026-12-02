@@ -3,6 +3,7 @@ from time import perf_counter
 from typing import Any, Dict, Optional, Union
 from uuid import uuid4
 
+from guardrail_ai.config import METRIC_DIRECTIONS
 from guardrail_ai.digital_judge.models import JudgeDecision
 
 
@@ -26,17 +27,6 @@ METRIC_CATEGORIES = {
     "privacy_score": "Privacy",
     "shap_importance": "Transparency",
     "transparency": "Transparency",
-}
-
-METRIC_DIRECTIONS = {
-    "statistical_parity": "upper",
-    "gini": "upper",
-    "psi": "upper",
-    "linf": "upper",
-    "ood_score": "upper",
-    "privacy_score": "lower",
-    "shap_importance": "two-sided",
-    "transparency": "two-sided",
 }
 
 
@@ -268,7 +258,8 @@ class GovernanceReportBuilder:
         if not all(isinstance(v, (int, float)) for v in [mean, std, k]):
             return "Threshold metadata not available"
 
-        direction = METRIC_DIRECTIONS.get(metric_name, "upper")
+        direction_key = "shap_importance" if metric_name == "transparency" else metric_name
+        direction = METRIC_DIRECTIONS.get(direction_key, "upper")
         upper = mean + (k * std)
         lower = mean - (k * std)
 

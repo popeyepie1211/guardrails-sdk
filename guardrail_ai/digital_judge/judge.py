@@ -59,7 +59,6 @@ class DigitalJudge:
         metric_status = self._extract_metric_status(governance_result)
         wdag_status = governance_result.get("wdag_status", {}) or {}
 
-        diagnosis_result = self._diagnose(metric_status, wdag_status)
         # Narrow optional-vital integration: absence is not evidence of health.
         # Keep existing diagnoses for genuine abnormal signals unchanged.
         source = governance_result.get("metrics") or governance_result.get("threshold_results") or {}
@@ -74,15 +73,30 @@ class DigitalJudge:
                 or self._status_from_value(result) == "error"
             )
         ]
+        for source_key in ("metrics", "threshold_results"):
+            shap_status = (governance_result.get(source_key) or {}).get("shap_status")
+            if isinstance(shap_status, dict) and shap_status.get("available") is False:
+                # Suppress both aliases before diagnosis, even if either has a stale value.
+                shap_signals = {"shap_importance", "transparency"}
+                metric_status.update(dict.fromkeys(shap_signals, "insufficient_evidence"))
+                unavailable = [item for item in unavailable if item.signal not in shap_signals]
+                unavailable.append(EvidenceItem(
+                    "shap_importance", "insufficient_evidence",
+                    str(shap_status.get("reason") or "SHAP evidence is explicitly unavailable."),
+                    source="VitalsEngine", strength=0.0,
+                ))
+                break
         for name in ("psi", "linf", "ood_score", "shap_importance", "statistical_parity", "privacy_score"):
+            if any(item.signal == name for item in unavailable):
+                continue
             entry = source.get(name)
-            if not isinstance(entry, dict) or entry.get("availability") not in {None, "AVAILABLE"}:
-                if not any(item.signal == name for item in unavailable):
-                    unavailable.append(EvidenceItem(name, "insufficient_evidence", "Required assessment evidence is absent or unavailable.", strength=0.0))
-            elif (entry.get("status") not in {"normal", "warning", "critical"}
-                  or not isinstance(entry.get("value"), (int, float))
-                  or not math.isfinite(entry["value"])):
-                unavailable.append(EvidenceItem(name, "insufficient_evidence", "A finite evaluated measurement is unavailable.", strength=0.0))
+            if not isinstance(entry, dict) or self._status_from_value(entry) not in {"normal", "warning", "critical"}:
+                unavailable.append(EvidenceItem(
+                    name, "insufficient_evidence", "Required assessment evidence is absent or unavailable.",
+                    strength=0.0,
+                ))
+        findings = self._diagnose(metric_status, wdag_status)
+        diagnosis_result = findings[0]
         nodes = wdag_status.get("nodes", wdag_status)
         timed_out = (wdag_status.get("heartbeat_status") == "timeout"
                      or wdag_status.get("heartbeat") == "timeout") or any(
@@ -122,14 +136,17 @@ class DigitalJudge:
                 recommended_action=recommendation.primary_action, recommendation=recommendation,
                 verdict="Assessment incomplete: unavailable dimensions have not been evaluated as healthy. Review available signals and missing-evidence reasons.",
                 domain=domain,
+                findings=[DiagnosisResult(Diagnosis.INSUFFICIENT_EVIDENCE, None, evidence)],
             )
         if unavailable:
             diagnosis_result = DiagnosisResult(
                 diagnosis=diagnosis_result.diagnosis, confidence=diagnosis_result.confidence,
                 evidence=diagnosis_result.evidence + unavailable,
             )
+        findings[0] = diagnosis_result
         if governance_result.get("evidence_is_current") is False:
-            diagnosis_result = DiagnosisResult(diagnosis_result.diagnosis, None, diagnosis_result.evidence)
+            findings = [DiagnosisResult(item.diagnosis, None, item.evidence) for item in findings]
+        diagnosis_result = findings[0]
         severity = self._assess_severity(
             diagnosis=diagnosis_result.diagnosis,
             confidence=diagnosis_result.confidence,
@@ -164,13 +181,14 @@ class DigitalJudge:
             recommendation=recommendation,
             verdict=verdict,
             domain=domain,
+            findings=findings,
         )
 
     def _diagnose(
         self,
         metric_status: Dict[str, str],
         wdag_status: Dict[str, Any],
-    ) -> DiagnosisResult:
+    ) -> List[DiagnosisResult]:
         psi = self._signal_weight(metric_status, "psi")
         ood = self._signal_weight(metric_status, "ood_score")
         linf = self._signal_weight(metric_status, "linf")
@@ -314,13 +332,10 @@ class DigitalJudge:
                     strength=1.0,
                 ))
 
-            return DiagnosisResult(
-                diagnosis=Diagnosis.NORMAL,
-                confidence=0.9,
-                evidence=evidence,
-            )
+            return [DiagnosisResult(Diagnosis.NORMAL, 0.9, evidence)]
 
-        return max(candidates, key=lambda item: item.confidence)
+        # Stable sorting preserves the existing primary choice, including ties.
+        return sorted(candidates, key=lambda item: item.confidence, reverse=True)
 
     def _assess_severity(
         self,
@@ -556,12 +571,13 @@ class DigitalJudge:
             if value.get("availability") not in {None, "AVAILABLE"}:
                 return str(value["availability"]).lower()
             status = value.get("status")
-            if status in {"normal", "warning", "critical"} and (
-                not isinstance(value.get("value"), (int, float)) or not math.isfinite(value["value"])
-            ):
-                return "error"
             if isinstance(status, str):
-                return status.lower()
+                status = status.lower()
+                if status in {"normal", "warning", "critical", "green", "healthy"}:
+                    measurement = value.get("value")
+                    if isinstance(measurement, bool) or not isinstance(measurement, (int, float)) or not math.isfinite(measurement):
+                        return "error"
+                return status
 
         if isinstance(value, str):
             lowered = value.lower()

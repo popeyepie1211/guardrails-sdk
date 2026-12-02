@@ -14,6 +14,7 @@ from typing import Dict, Any
 import pandas as pd
 import numpy as np
 from guardrail_ai import metrics
+from guardrail_ai.config import METRIC_DIRECTIONS
 from guardrail_ai.core.persistence import PersistenceManager
 from guardrail_ai.core.validator import Validator
 from guardrail_ai.core.threshold import ThresholdEvaluator
@@ -30,16 +31,7 @@ class VitalsEngine:
     Core orchestration engine for computing and evaluating model vitals.
     """
 
-    METRIC_DIRECTIONS = {
-        "statistical_parity": "upper",
-        "gini": "upper",
-        "psi": "upper",
-        "linf": "upper",
-        "ood_score": "upper",
-        "privacy_score": "lower",
-        # Attribution spread can change in either direction; it is not quality.
-        "shap_importance": "two-sided",
-    }
+    METRIC_DIRECTIONS = METRIC_DIRECTIONS
 
     def __init__(self, baseline: Dict[str, Any], metadata: Dict[str, Any]) -> None:
         """
