@@ -1,4 +1,5 @@
 from typing import Any, Dict, List, Optional, Tuple
+import math
 
 from guardrail_ai.digital_judge.models import (
     Diagnosis,
@@ -59,6 +60,76 @@ class DigitalJudge:
         wdag_status = governance_result.get("wdag_status", {}) or {}
 
         diagnosis_result = self._diagnose(metric_status, wdag_status)
+        # Narrow optional-vital integration: absence is not evidence of health.
+        # Keep existing diagnoses for genuine abnormal signals unchanged.
+        source = governance_result.get("metrics") or governance_result.get("threshold_results") or {}
+        unavailable = [
+            EvidenceItem(signal=name, status=self._status_from_value(result) or "unknown",
+                         detail=str(result.get("reason") or "Measurement unavailable"),
+                         source="VitalsEngine", strength=0.0)
+            for name, result in source.items()
+            if isinstance(result, dict) and (
+                result.get("availability") in {"NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE", "ERROR"}
+                or result.get("status") in {"no_baseline", "unavailable", "error"}
+                or self._status_from_value(result) == "error"
+            )
+        ]
+        for name in ("psi", "linf", "ood_score", "shap_importance", "statistical_parity", "privacy_score"):
+            entry = source.get(name)
+            if not isinstance(entry, dict) or entry.get("availability") not in {None, "AVAILABLE"}:
+                if not any(item.signal == name for item in unavailable):
+                    unavailable.append(EvidenceItem(name, "insufficient_evidence", "Required assessment evidence is absent or unavailable.", strength=0.0))
+            elif (entry.get("status") not in {"normal", "warning", "critical"}
+                  or not isinstance(entry.get("value"), (int, float))
+                  or not math.isfinite(entry["value"])):
+                unavailable.append(EvidenceItem(name, "insufficient_evidence", "A finite evaluated measurement is unavailable.", strength=0.0))
+        nodes = wdag_status.get("nodes", wdag_status)
+        timed_out = (wdag_status.get("heartbeat_status") == "timeout"
+                     or wdag_status.get("heartbeat") == "timeout") or any(
+            isinstance(node, dict) and node.get("heartbeat", {}).get("state") == "timed_out"
+            for node in nodes.values()
+        )
+        if timed_out:
+            timeout_evidence = EvidenceItem("heartbeat", "warning",
+                "Successfully evaluated telemetry has not refreshed the activity timestamp within its timeout. This does not establish an SDK crash.",
+                source="HeartbeatMonitor")
+            diagnosis_result = DiagnosisResult(
+                Diagnosis.TELEMETRY_TIMEOUT if diagnosis_result.diagnosis == Diagnosis.NORMAL else diagnosis_result.diagnosis,
+                None if diagnosis_result.diagnosis == Diagnosis.NORMAL else diagnosis_result.confidence,
+                ([timeout_evidence] if diagnosis_result.diagnosis == Diagnosis.NORMAL else diagnosis_result.evidence + [timeout_evidence]),
+            )
+        elif (any(isinstance(node, dict) and node.get("status") == "grey" for node in nodes.values())
+              or wdag_status.get("inactive_nodes") or wdag_status.get("zombie_nodes")
+              or wdag_status.get("heartbeat_status") in ("lost", "missing", "inactive")
+              or wdag_status.get("heartbeat") in ("lost", "missing", "inactive")):
+            unavailable.append(EvidenceItem("heartbeat", "insufficient_evidence",
+                "Grey node has no confirmed current activity evidence; service failure is not established.", strength=0.0))
+        if unavailable and diagnosis_result.diagnosis == Diagnosis.NORMAL:
+            observed = [self._metric_evidence(name, metric_status) for name, status in metric_status.items()
+                        if status in {"warning", "critical"}]
+            evidence = unavailable + observed
+            reasons = [item.detail for item in evidence]
+            severity = Severity.HIGH if any(item.status == "critical" for item in observed) else (
+                Severity.MEDIUM if observed else Severity.LOW)
+            recommendation = Recommendation(
+                primary_action=GovernanceAction.HUMAN_GOVERNANCE_REVIEW,
+                supporting_actions=[], urgency=self._urgency_for(severity),
+                owner_hint="Model Owner", rationale=reasons, automation_allowed=False,
+            )
+            return JudgeDecision(
+                diagnosis=Diagnosis.INSUFFICIENT_EVIDENCE, severity=severity, confidence=None,
+                reason=reasons, evidence=evidence,
+                recommended_action=recommendation.primary_action, recommendation=recommendation,
+                verdict="Assessment incomplete: unavailable dimensions have not been evaluated as healthy. Review available signals and missing-evidence reasons.",
+                domain=domain,
+            )
+        if unavailable:
+            diagnosis_result = DiagnosisResult(
+                diagnosis=diagnosis_result.diagnosis, confidence=diagnosis_result.confidence,
+                evidence=diagnosis_result.evidence + unavailable,
+            )
+        if governance_result.get("evidence_is_current") is False:
+            diagnosis_result = DiagnosisResult(diagnosis_result.diagnosis, None, diagnosis_result.evidence)
         severity = self._assess_severity(
             diagnosis=diagnosis_result.diagnosis,
             confidence=diagnosis_result.confidence,
@@ -147,7 +218,7 @@ class DigitalJudge:
                 ],
             ))
 
-        if ood >= 0.65 and psi < 0.65:
+        if ood >= 0.65 and psi < 0.65 and metric_status.get("psi") in {"normal", "warning", "critical"}:
             candidates.append(DiagnosisResult(
                 diagnosis=Diagnosis.ADVERSARIAL_PROBE,
                 confidence=self._confidence([ood, max(0.35, 1 - psi)]),
@@ -163,7 +234,7 @@ class DigitalJudge:
                 ],
             ))
 
-        if fairness >= 0.65 and psi < 0.65:
+        if fairness >= 0.65 and psi < 0.65 and metric_status.get("psi") in {"normal", "warning", "critical"}:
             candidates.append(DiagnosisResult(
                 diagnosis=Diagnosis.MODEL_BIAS,
                 confidence=self._confidence([fairness, max(0.35, 1 - psi)]),
@@ -254,7 +325,7 @@ class DigitalJudge:
     def _assess_severity(
         self,
         diagnosis: Diagnosis,
-        confidence: float,
+        confidence: Optional[float],
         domain: str,
         evidence: List[EvidenceItem],
     ) -> Severity:
@@ -267,13 +338,14 @@ class DigitalJudge:
             Diagnosis.SECURITY_RISK: Severity.HIGH,
             Diagnosis.TRANSPARENCY_DEGRADATION: Severity.MEDIUM,
             Diagnosis.SDK_FAILURE: Severity.CRITICAL,
+            Diagnosis.TELEMETRY_TIMEOUT: Severity.LOW,
             Diagnosis.SYSTEM_INSTABILITY: Severity.CRITICAL,
             Diagnosis.MODEL_PERFORMANCE_ANOMALY: Severity.MEDIUM,
         }[diagnosis]
 
         index = SEVERITY_ORDER.index(base)
 
-        if confidence < 0.7 and index > 1:
+        if confidence is not None and confidence < 0.7 and index > 1:
             index -= 1
 
         if any(item.status == "critical" for item in evidence):
@@ -299,12 +371,17 @@ class DigitalJudge:
             Diagnosis.SECURITY_RISK: "Security / ML Operations Team",
             Diagnosis.TRANSPARENCY_DEGRADATION: "Model Explainability Review Team",
             Diagnosis.SDK_FAILURE: "Platform / SDK Operations Team",
+            Diagnosis.TELEMETRY_TIMEOUT: "Platform / Model Owner",
             Diagnosis.SYSTEM_INSTABILITY: "ML Platform Incident Team",
             Diagnosis.MODEL_PERFORMANCE_ANOMALY: "Model Owner / ML Operations Team",
             Diagnosis.NORMAL: "Model Owner",
         }[diagnosis]
 
         action_map: Dict[Diagnosis, Tuple[GovernanceAction, List[GovernanceAction]]] = {
+            Diagnosis.TELEMETRY_TIMEOUT: (
+                GovernanceAction.CHECK_INFRASTRUCTURE,
+                [GovernanceAction.NOTIFY_OWNER],
+            ),
             Diagnosis.NORMAL: (
                 GovernanceAction.NO_ACTION,
                 [],
@@ -417,7 +494,7 @@ class DigitalJudge:
         model_id: Optional[str],
         diagnosis: Diagnosis,
         severity: Severity,
-        confidence: float,
+        confidence: Optional[float],
         reasons: List[str],
         recommendation: Recommendation,
         domain: str,
@@ -445,6 +522,8 @@ class DigitalJudge:
                 "Security-related threshold violations indicate abnormal model robustness or input integrity risk.",
             Diagnosis.SDK_FAILURE:
                 "Heartbeat monitoring indicates telemetry loss or inactive monitoring components.",
+            Diagnosis.TELEMETRY_TIMEOUT:
+                "Previously observed telemetry is now overdue under the activity timeout. Silence alone does not prove an SDK crash; confirm expected activity and telemetry delivery.",
             Diagnosis.SYSTEM_INSTABILITY:
                 "Multiple WDAG components are degraded, indicating possible cascading system instability.",
         }.get(
@@ -452,10 +531,11 @@ class DigitalJudge:
             "The monitoring output indicates a governance-relevant anomaly requiring review.",
         )
 
+        support = f"Rule-derived support is {confidence:.2f} (not a calibrated probability)." if confidence is not None else "Current assessment support is unavailable."
         return (
             f"The Digital Judge determined that {model_name} is experiencing {diagnosis_text} "
             f"with {severity.value.title()} severity in the {domain} domain. "
-            f"{explanation} Confidence is {confidence:.2f}. "
+            f"{explanation} {support} "
             f"Recommended governance action: {action_text}."
         )
 
@@ -473,7 +553,13 @@ class DigitalJudge:
 
     def _status_from_value(self, value: Any) -> Optional[str]:
         if isinstance(value, dict):
+            if value.get("availability") not in {None, "AVAILABLE"}:
+                return str(value["availability"]).lower()
             status = value.get("status")
+            if status in {"normal", "warning", "critical"} and (
+                not isinstance(value.get("value"), (int, float)) or not math.isfinite(value["value"])
+            ):
+                return "error"
             if isinstance(status, str):
                 return status.lower()
 
@@ -508,15 +594,12 @@ class DigitalJudge:
         return round(min(confidence, 0.99), 3)
 
     def _heartbeat_lost(self, wdag_status: Dict[str, Any]) -> bool:
-        heartbeat = wdag_status.get("heartbeat") or wdag_status.get("heartbeat_status")
-        if isinstance(heartbeat, str):
-            return heartbeat.lower() in {"lost", "missing", "critical", "inactive", "timeout"}
-
-        dead_nodes = (
-            wdag_status.get("dead_nodes")
-            or wdag_status.get("zombie_nodes")
-            or wdag_status.get("inactive_nodes")
-        )
+        # Explicit reported failure remains supported; inactivity alone is not proof.
+        if (wdag_status.get("confirmed_sdk_failure") is True
+                or wdag_status.get("heartbeat_status") == "critical"
+                or wdag_status.get("heartbeat") == "critical"):
+            return True
+        dead_nodes = wdag_status.get("dead_nodes")
         return isinstance(dead_nodes, list) and len(dead_nodes) > 0
 
     def _count_wdag_nodes(self, wdag_status: Dict[str, Any], statuses: set) -> int:

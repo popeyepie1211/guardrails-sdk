@@ -9,6 +9,7 @@ const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
 // ── Health → color mapping (reuses existing palette: red, orange, amber, yellow, emerald) ──
 const HEALTH_CONFIG = {
+  INCOMPLETE:{ bg: 'bg-slate-500/15', border: 'border-slate-500/50', text: 'text-slate-300', dot: 'bg-slate-500', glow: '' },
   CRITICAL:  { bg: 'bg-red-500/15',    border: 'border-red-500/50',    text: 'text-red-400',     dot: 'bg-red-500',     glow: 'shadow-[0_0_12px_rgba(239,68,68,0.3)]' },
   UNHEALTHY: { bg: 'bg-orange-500/15',  border: 'border-orange-500/50',  text: 'text-orange-400',  dot: 'bg-orange-500',  glow: 'shadow-[0_0_12px_rgba(249,115,22,0.3)]' },
   DEGRADED:  { bg: 'bg-amber-500/15',   border: 'border-amber-500/50',   text: 'text-amber-400',   dot: 'bg-amber-500',   glow: 'shadow-[0_0_12px_rgba(245,158,11,0.3)]' },
@@ -115,7 +116,7 @@ const DiagnosisSummary = ({ diagnosis, severity, confidence, verdict }) => (
         </div>
       </div>
       <div>
-        <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Confidence</div>
+        <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Rule support (uncalibrated)</div>
         <div className="text-white font-bold text-sm">{confidence != null ? `${(confidence * 100).toFixed(0)}%` : '—'}</div>
       </div>
     </div>

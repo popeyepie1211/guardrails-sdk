@@ -13,11 +13,11 @@ Usage:
     
 Environment Variables:
     REDIS_URL: Redis connection string (default: redis://localhost:6379)
-    DB_USER: PostgreSQL user (default: postgres)
+    DB_USER: PostgreSQL user (required)
     DB_PASSWORD: PostgreSQL password
-    DB_HOST: PostgreSQL host (default: 127.0.0.1)
-    DB_PORT: PostgreSQL port (default: 5432)
-    DB_NAME: PostgreSQL database (default: postgres)
+    DB_HOST: PostgreSQL host (required)
+    DB_PORT: PostgreSQL port (required)
+    DB_NAME: PostgreSQL database (required)
     WORKER_TIMEOUT: Read timeout in seconds (default: 30)
     BATCH_SIZE_LIMIT: Max items to process per batch (default: 1000)
 """
@@ -26,8 +26,8 @@ import json
 import os
 import logging
 import sys
-import pickle
 import pandas as pd
+from guardrail_ai.core.database import connect_database
 import psycopg
 from psycopg.rows import dict_row
 from datetime import datetime, timezone
@@ -36,8 +36,8 @@ import redis
 from redis import Redis
 import time
 import numpy as np
-import shap
-from sklearn.pipeline import Pipeline as SklearnPipeline
+import hashlib
+from copy import deepcopy
 
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -47,7 +47,15 @@ if hasattr(sys.stderr, "reconfigure"):
 
 # Core Engine Imports
 from guardrail_ai.core.vitals_engine import VitalsEngine
+from guardrail_ai.config import DOMAIN_CONFIG
+# Re-export the existing helpers for callers; baseline and worker share one runtime.
+from guardrail_ai.metrics.transparency import (
+    _artifact_cache_key, _load_artifact, _prepare_feature_frame,
+    _load_background_frame, _build_prediction_function, _get_model_bundle,
+    compute_shap_for_batch, model_bundle_cache,
+)
 from guardrail_ai.core.validator import Validator
+from guardrail_ai.core.exceptions import GuardrailException
 from guardrail_ai.wdag.node import Node
 from guardrail_ai.wdag.graph import WDAG
 from guardrail_ai.wdag.executor import WDAGExecutor
@@ -71,23 +79,25 @@ logger = logging.getLogger(__name__)
 # CONFIGURATION
 # ============================================
 REDIS_URL = os.getenv('REDIS_URL', 'redis://localhost:6379')
-DB_USER = os.getenv('DB_USER', 'postgres')
-DB_PASSWORD = os.getenv('DB_PASSWORD', 'password')
-DB_HOST = os.getenv('DB_HOST', '127.0.0.1')
-DB_PORT = os.getenv('DB_PORT', '5432')
-DB_NAME = os.getenv('DB_NAME', 'postgres')
+DB_USER = os.getenv('DB_USER')
+DB_PASSWORD = os.getenv('DB_PASSWORD')
+DB_HOST = os.getenv('DB_HOST')
+DB_PORT = os.getenv('DB_PORT')
+DB_NAME = os.getenv('DB_NAME')
 WORKER_TIMEOUT = int(os.getenv('WORKER_TIMEOUT', '30'))
 BATCH_SIZE_LIMIT = int(os.getenv('BATCH_SIZE_LIMIT', '1000'))
 STORE_RAW_EVENTS = os.getenv('STORE_RAW_EVENTS', 'false').strip().lower() in {'1', 'true', 'yes', 'on'}
 
 VITALS_QUEUE = 'vitals_queue'
+PROCESSING_QUEUE = 'vitals_processing'
 DEAD_LETTER_QUEUE = 'vitals_dead_letter'
+# Session lock held on the processing DB connection; released on disconnect.
+WORKER_LOCK_ID = 7344892104
 
 # ============================================
 # GLOBAL STATE
 # ============================================
 # Cache real model artifacts and SHAP explainers by model_id + version.
-model_bundle_cache: Dict[str, Dict[str, Any]] = {}
 shap_validation_cache: Dict[str, bool] = {}
 wdag_runtime_cache: Dict[str, Dict[str, Any]] = {}
 
@@ -180,16 +190,11 @@ def extract_prediction_value(item: Dict[str, Any]) -> Any:
 def get_db_connection():
     """Create a new PostgreSQL connection."""
     try:
-        conn = psycopg.connect(
-            user=DB_USER,
-            password=DB_PASSWORD,
-            host=DB_HOST,
-            port=DB_PORT,
-            dbname=DB_NAME
-        )
+        conn = connect_database(dict(DB_USER=DB_USER, DB_PASSWORD=DB_PASSWORD, DB_HOST=DB_HOST,
+                                    DB_PORT=DB_PORT, DB_NAME=DB_NAME))
         return conn
     except Exception as e:
-        logger.error(f"[ERROR] Failed to connect to database: {e}")
+        logger.error("[ERROR] Database connection failed; check configuration and availability.")
         raise
 
 # ============================================
@@ -268,7 +273,8 @@ def transform_payload_to_dataframe(
 def build_engine_and_graph(
     model_id: str,
     baseline: Dict[str, Any],
-    metadata: Dict[str, Any]
+    metadata: Dict[str, Any],
+    *, signature=None,
 ) -> tuple:
     """
     Build VitalsEngine and reuse WDAG graph/heartbeat state per model.
@@ -281,7 +287,10 @@ def build_engine_and_graph(
     """
     engine = VitalsEngine(baseline=baseline, metadata=metadata)
 
+    signature = signature or runtime_signature(baseline, metadata)
     runtime = wdag_runtime_cache.get(model_id)
+    if runtime is not None and runtime.get("signature") != signature:
+        runtime = None
 
     if runtime is None:
         graph = WDAG()
@@ -302,6 +311,12 @@ def build_engine_and_graph(
         runtime = {
             "graph": graph,
             "heartbeat": heartbeat,
+            "persistence": engine.persistence,
+            "signature": signature,
+            "restored": False,
+            "last_metrics": {},
+            "last_measurement_time": None,
+            "domain": metadata.get("domain", "standard"),
         }
         wdag_runtime_cache[model_id] = runtime
 
@@ -313,13 +328,99 @@ def build_engine_and_graph(
 
     executor = WDAGExecutor(graph, engine)
     executor.heartbeat = heartbeat
+    engine.persistence = runtime["persistence"]
 
     return engine, graph, executor
 
 
-def _artifact_cache_key(model_id: str, metadata: Dict[str, Any]) -> str:
-    version = str(metadata.get("model_version", "latest"))
-    return f"{model_id}:{version}"
+def runtime_signature(baseline, metadata):
+    """Model/config-specific identity; SHAP arrays and node envelope are batch data."""
+    config = {key: value for key, value in metadata.items() if key not in {"shap_values", "node_name", "model_name"}}
+    encoded = json.dumps([1, baseline, config, DOMAIN_CONFIG.get(metadata.get("domain"))], sort_keys=True, allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def copy_runtime(runtime):
+    if runtime is None:
+        return None
+    copied = deepcopy(runtime)
+    copied["heartbeat"].clock = runtime["heartbeat"].clock
+    return copied
+
+
+def runtime_checkpoint(runtime):
+    return {
+        "version": 1, "signature": runtime["signature"],
+        "metric_history": {name: list(history) for name, history in runtime["persistence"].metric_history.items()},
+        "nodes": {name: {"direct_status": node.direct_status,
+                         "direct_history": list(node.status_history),
+                         "assessment_complete": node.assessment_complete}
+                  for name, node in runtime["graph"].nodes.items()},
+        "last_seen": {name: timestamp.isoformat() for name, timestamp in runtime["heartbeat"].last_seen.items()},
+        "timed_out": sorted(runtime["heartbeat"].timed_out),
+        "last_measurement_time": runtime["last_measurement_time"],
+    }
+
+
+def restore_runtime_state(db_conn, model_id, runtime):
+    """Restore only committed, compatible JSON checkpoints; never guess from legacy statuses."""
+    with db_conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute("""
+            SELECT time, metrics, wdag_trace FROM (
+                SELECT time, metrics, wdag_trace FROM model_vitals WHERE model_id = %s
+                UNION ALL
+                SELECT time, metrics_json AS metrics, wdag_status_json AS wdag_trace
+                FROM governance_decisions WHERE model_id = %s AND metrics_json ? '_runtime_state'
+            ) states ORDER BY time DESC LIMIT 1;
+        """, (model_id, model_id))
+        row = cursor.fetchone()
+    runtime["restored"] = True
+    if not row or not row.get("metrics"):
+        return False
+    metrics = _normalize_json_field(row["metrics"], "metrics")
+    checkpoint = metrics.get("_runtime_state", {})
+    if checkpoint.get("version") != 1 or checkpoint.get("signature") != runtime["signature"]:
+        return False
+    for name, history in checkpoint["metric_history"].items():
+        if any(status not in {"normal", "warning", "critical"} for status in history):
+            raise ValueError("Invalid persisted metric history")
+        runtime["persistence"].metric_history[name] = list(history[-5:])
+    graph = runtime["graph"]
+    trace = _normalize_json_field(row.get("wdag_trace", {}), "wdag_trace")
+    for name, state in checkpoint["nodes"].items():
+        if name in graph.nodes:
+            node = graph.nodes[name]
+            node.status = state["direct_status"]
+            node.status_history = list(state["direct_history"][-5:])
+            node.assessment_complete = state["assessment_complete"]
+            node.metrics = trace.get(name, {}).get("metrics", {})
+    heartbeat = runtime["heartbeat"]
+    heartbeat.timed_out = set(checkpoint["timed_out"])
+    for name, timestamp in checkpoint["last_seen"].items():
+        if name in graph.nodes:
+            heartbeat.last_seen[name] = datetime.fromisoformat(timestamp)
+            graph.nodes[name].heartbeat = {"state": "timed_out" if name in heartbeat.timed_out else "recent", "last_seen": timestamp}
+    graph.propagate_impact(next(iter(graph.nodes.values())))
+    runtime["last_metrics"] = metrics
+    runtime["last_measurement_time"] = checkpoint["last_measurement_time"]
+    return True
+
+
+def restore_observed_runtimes(db_conn):
+    """Idle monitoring after restart covers only models with real committed observations."""
+    with db_conn.cursor(row_factory=dict_row) as cursor:
+        cursor.execute("""
+            SELECT b.model_id FROM model_baselines b
+            JOIN LATERAL (
+                SELECT metrics FROM model_vitals WHERE model_id = b.model_id
+                ORDER BY time DESC LIMIT 1
+            ) latest ON TRUE WHERE latest.metrics ? '_runtime_state';
+        """)
+        model_ids = [row["model_id"] for row in cursor.fetchall()]
+    for model_id in model_ids:
+        baseline, metadata = load_model_config(db_conn, model_id)
+        build_engine_and_graph(model_id, baseline, metadata)
+        restore_runtime_state(db_conn, model_id, wdag_runtime_cache[model_id])
 
 
 def validate_shap_runtime_config(model_id: str, metadata: Dict[str, Any]) -> None:
@@ -353,160 +454,6 @@ def validate_shap_runtime_config(model_id: str, metadata: Dict[str, Any]) -> Non
     shap_validation_cache[cache_key] = True
     logger.info(f"[OK] SHAP runtime config validated for {cache_key}")
 
-
-def _load_artifact(path: str) -> Any:
-    if not path:
-        raise ValueError("Artifact path is empty")
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"Artifact not found at {path}")
-
-    # Try joblib first, then fallback to pickle for generic serialized objects.
-    try:
-        import joblib
-        return joblib.load(path)
-    except Exception:
-        with open(path, "rb") as f:
-            return pickle.load(f)
-
-
-def _prepare_feature_frame(df: pd.DataFrame, metadata: Dict[str, Any]) -> pd.DataFrame:
-    feature_order = metadata.get("feature_order") or metadata.get("feature_columns") or []
-    if not feature_order:
-        raise ValueError("metadata.feature_columns or metadata.feature_order is required for SHAP")
-
-    missing = [col for col in feature_order if col not in df.columns]
-    if missing:
-        raise ValueError(f"Missing SHAP feature columns: {missing}")
-
-    return df[feature_order].copy()
-
-
-def _load_background_frame(feature_cols: List[str], metadata: Dict[str, Any]) -> pd.DataFrame:
-    bg_path = metadata.get("shap_background_path")
-    bg_rows = int(metadata.get("shap_background_rows", 200))
-
-    if bg_path:
-        if not os.path.exists(bg_path):
-            raise FileNotFoundError(f"shap_background_path not found: {bg_path}")
-        bg_df = pd.read_csv(bg_path)
-        missing = [col for col in feature_cols if col not in bg_df.columns]
-        if missing:
-            raise ValueError(f"Background data missing required columns: {missing}")
-        return bg_df[feature_cols].head(bg_rows)
-
-    # Fall back to static samples in metadata if provided.
-    samples = metadata.get("shap_background_samples")
-    if isinstance(samples, list) and samples:
-        bg_df = pd.DataFrame(samples)
-        missing = [col for col in feature_cols if col not in bg_df.columns]
-        if missing:
-            raise ValueError(f"shap_background_samples missing required columns: {missing}")
-        return bg_df[feature_cols].head(bg_rows)
-
-    raise ValueError("SHAP requires shap_background_path or shap_background_samples in metadata")
-
-
-def _build_prediction_function(
-    model: Any,
-    preprocessor: Optional[Any],
-    feature_cols: List[str],
-    expect_2d_output: bool = False,
-) -> Callable[[np.ndarray], np.ndarray]:
-    def _predict_internal(raw_array: np.ndarray) -> np.ndarray:
-        frame = pd.DataFrame(raw_array, columns=feature_cols)
-        transformed = preprocessor.transform(frame) if preprocessor is not None else frame.values
-
-        if hasattr(model, "predict_proba"):
-            proba = model.predict_proba(transformed)
-            if getattr(proba, "ndim", 1) == 2 and proba.shape[1] > 1:
-                out = proba[:, 1]
-            else:
-                out = np.ravel(proba)
-        elif hasattr(model, "decision_function"):
-            out = model.decision_function(transformed)
-        else:
-            out = model.predict(transformed)
-
-        out = np.asarray(out)
-        if expect_2d_output and out.ndim == 1:
-            return out.reshape(-1, 1)
-        return out
-
-    return _predict_internal
-
-
-def _get_model_bundle(model_id: str, metadata: Dict[str, Any], feature_cols: List[str]) -> Dict[str, Any]:
-    cache_key = _artifact_cache_key(model_id, metadata)
-    if cache_key in model_bundle_cache:
-        return model_bundle_cache[cache_key]
-
-    model_path = metadata.get("model_artifact_path")
-    if not model_path:
-        raise ValueError("metadata.model_artifact_path is required for production SHAP")
-
-    preprocessor_path = metadata.get("preprocessor_artifact_path")
-    explainer_type = str(metadata.get("shap_explainer_type", "auto")).lower()
-
-    model = _load_artifact(model_path)
-    preprocessor = _load_artifact(preprocessor_path) if preprocessor_path else None
-
-
-    # Auto-detect sklearn Pipeline and split into preprocessor + estimator
-    if isinstance(model, SklearnPipeline):
-        if preprocessor_path:
-            logger.warning(
-                f"[WARN] model_artifact_path for {model_id} is a sklearn Pipeline, "
-                f"but preprocessor_artifact_path is also set. "
-                f"Preferring the explicit preprocessor_artifact_path; "
-                f"using the last Pipeline step as the estimator."
-            )
-            # Use the last step as the estimator, keep the explicitly-loaded preprocessor
-            model = model.steps[-1][1]
-        else:
-            # Auto-split: all steps except last become the preprocessor,
-            # last step becomes the estimator. Both retain their fitted state
-            # because we're referencing the same already-fitted step objects.
-            if len(model.steps) > 1:
-                preprocessor = SklearnPipeline(model.steps[:-1])
-            # else: single-step pipeline, no preprocessor needed
-            model = model.steps[-1][1]
-            logger.info(
-                f"[OK] Detected combined sklearn Pipeline at model_artifact_path for {model_id}; "
-                f"auto-splitting into preprocessor ({len(preprocessor.steps) if preprocessor else 0} steps) "
-                f"+ estimator ({type(model).__name__}) for SHAP"
-            )
-
-
-    background_df = _load_background_frame(feature_cols, metadata)
-    background_array = background_df.values
-    transformed_background = (
-        preprocessor.transform(background_df) if preprocessor is not None else background_array
-    )
-
-    predict_fn = _build_prediction_function(model, preprocessor, feature_cols)
-
-    if explainer_type == "tree":
-        explainer = shap.TreeExplainer(model, data=transformed_background)
-    elif explainer_type == "linear":
-        explainer = shap.LinearExplainer(model, transformed_background)
-    elif explainer_type == "kernel":
-        explainer = shap.KernelExplainer(predict_fn, background_array)
-    else:
-        explainer = shap.Explainer(predict_fn, background_array)
-
-    bundle = {
-        "cache_key": cache_key,
-        "model": model,
-        "preprocessor": preprocessor,
-        "predict_fn": predict_fn,
-        "explainer": explainer,
-        "feature_cols": feature_cols,
-        "model_version": str(metadata.get("model_version", "latest")),
-        "explainer_type": explainer_type,
-    }
-    model_bundle_cache[cache_key] = bundle
-    logger.info(f"[OK] Loaded model artifact and SHAP explainer for {cache_key}")
-    return bundle
 
 # ============================================
 # MODEL CONFIG LOADING (DB-backed)
@@ -676,8 +623,9 @@ def persist_heartbeat_log(
             continue
         node_name = node.get("name")
         status = node.get("status")
-        if isinstance(node_name, str):
-            alive = str(status).lower() != "grey"
+        heartbeat = node.get("heartbeat", {})
+        if isinstance(node_name, str) and heartbeat.get("state") in {"recent", "timed_out"}:
+            alive = heartbeat["state"] == "recent"
             records.append((event_time, model_id, node_name, alive))
 
     if records:
@@ -695,9 +643,9 @@ def load_node_state(
     model_id: str,
 ) -> Dict[str, Any]:
     """
-    Load the most recent node state for each node of a given model from
-    node_status_history. Used to seed WDAG node states at the start of
-    each batch, enabling cross-batch heartbeat timeout detection.
+    Legacy status-history inspection helper. Production restoration now uses
+    compatible runtime checkpoints, not status-write timestamps as heartbeats.
+    The returned last_seen is a status event time, not independent SDK activity.
 
     Returns a dict mapping node_name -> {"status": str, "last_seen": datetime}.
     Returns empty dict if no prior history exists (first-ever batch for this model).
@@ -778,131 +726,155 @@ def persist_governance_decision(
         ),
     )
 
-# ============================================
-# SHAP COMPUTATION
-# ============================================
-def compute_shap_for_batch(
-    df: pd.DataFrame,
-    metadata: Dict[str, Any],
-    model_id: str
-) -> Dict[str, Any]:
+
+def check_idle_heartbeats(db_conn):
+    """Evaluate silence on the existing worker polling loop, without fake vitals.
+
+    A transition is committed once using existing governance/history tables.
+    Historical metrics remain labelled historical; they are not recomputed.
     """
-    Compute SHAP values using the real production model artifact.
-    Returns batch scalar score, per-feature summary, and raw values for engine usage.
-    """
-    feature_cols = metadata.get("feature_order") or metadata.get("feature_columns") or []
-    if not feature_cols:
-        return {
-            "available": False,
-            "reason": "missing_feature_columns",
-            "shap_values": None,
-            "score": 0.0,
-            "feature_importance": {},
-            "top_features": [],
-            "model_version": str(metadata.get("model_version", "unknown")),
-            "explainer_type": str(metadata.get("shap_explainer_type", "unknown")),
-        }
-
-    try:
-        X_df = _prepare_feature_frame(df, metadata)
-        bundle = _get_model_bundle(model_id, metadata, feature_cols)
-        explainer = bundle["explainer"]
-        predict_fn = bundle["predict_fn"]
-        explainer_type = bundle["explainer_type"]
-
-        if explainer_type == "tree" and bundle.get("preprocessor") is not None:
-            X_eval = bundle["preprocessor"].transform(X_df)
-            raw_shap = explainer.shap_values(X_eval)
-        elif explainer_type == "tree":
-            raw_shap = explainer.shap_values(X_df.values)
-        elif explainer_type == "linear":
-            X_eval = bundle["preprocessor"].transform(X_df) if bundle.get("preprocessor") is not None else X_df.values
-            raw_shap = explainer.shap_values(X_eval)
-        elif explainer_type == "kernel":
-            raw_shap = explainer.shap_values(X_df.values)
-        else:
-            raw_shap = explainer(X_df.values)
-            raw_shap = raw_shap.values if hasattr(raw_shap, "values") else raw_shap
-
-        if isinstance(raw_shap, list):
-            shap_values = np.mean([np.abs(np.asarray(v)) for v in raw_shap], axis=0)
-        else:
-            shap_values = np.abs(np.asarray(raw_shap))
-
-        # Handle multiclass outputs: shap may return a 3D array (n_samples, n_features, n_classes)
-        # Reduce across the class axis by taking the mean absolute contribution per feature.
-        if shap_values.ndim == 3:
-            shap_values = np.mean(shap_values, axis=2)
-
-        if shap_values.ndim == 1:
-            shap_values = shap_values.reshape(-1, 1)
-
-        mean_abs = np.mean(shap_values, axis=0)
-        importance_map = {
-            feature_cols[i]: float(mean_abs[i])
-            for i in range(min(len(feature_cols), len(mean_abs)))
-        }
-        top_features = [
-            {"name": name, "weight": weight}
-            for name, weight in sorted(importance_map.items(), key=lambda item: item[1], reverse=True)[:5]
-        ]
-
-        score = float(np.mean(list(importance_map.values()))) if importance_map else 0.0
-        logger.info(
-            f"[OK] Computed SHAP from real model for {model_id} "
-            f"(version={bundle['model_version']}, features={len(importance_map)})"
-        )
-
-        return {
-            "available": True,
-            "reason": "ok",
-            "shap_values": shap_values,
-            "score": score,
-            "feature_importance": importance_map,
-            "top_features": top_features,
-            "model_version": bundle["model_version"],
-            "explainer_type": bundle["explainer_type"],
-        }
-
-    except Exception as e:
-        logger.error(f"[ERROR] SHAP computation unavailable for {model_id}: {e}")
-        return {
-            "available": False,
-            "reason": str(e),
-            "shap_values": None,
-            "score": 0.0,
-            "feature_importance": {},
-            "top_features": [],
-            "model_version": str(metadata.get("model_version", "unknown")),
-            "explainer_type": str(metadata.get("shap_explainer_type", "unknown")),
-        }
+    transitions = []
+    for model_id, runtime in list(wdag_runtime_cache.items()):
+        previous = copy_runtime(runtime)
+        timed_out = runtime["heartbeat"].check_timeouts()
+        if not timed_out:
+            continue
+        try:
+            event_time = runtime["heartbeat"].clock()
+            batch_id = f"heartbeat:{model_id}:{max(runtime['heartbeat'].last_seen.values()).isoformat()}"
+            metrics = deepcopy(runtime["last_metrics"])
+            metrics.pop("_runtime_state", None)
+            metrics["evidence_freshness"] = "historical"
+            metrics["_runtime_state"] = runtime_checkpoint(runtime)
+            trace = runtime["graph"].to_dict()
+            context = {
+                "model_id": model_id, "domain": runtime["domain"],
+                "environment": os.getenv("GUARDRAIL_ENV", "Production"),
+                "metrics": metrics, "threshold_results": metrics,
+                "evidence_is_current": False,
+                "wdag_status": {"nodes": trace, "heartbeat_status": "timeout",
+                                "timed_out_nodes": timed_out},
+            }
+            decision = DigitalJudge().judge(context)
+            report = GovernanceReportBuilder().build(decision, context)
+            with db_conn.cursor() as cursor:
+                persist_node_status_history(cursor, event_time, model_id, batch_id, trace)
+                persist_heartbeat_log(cursor, event_time, model_id, trace)
+                persist_governance_decision(cursor, event_time, model_id, batch_id,
+                    runtime["domain"], context["environment"], decision, report, trace, metrics)
+            db_conn.commit()
+            runtime["last_metrics"] = metrics
+            transitions.append(model_id)
+        except Exception:
+            db_conn.rollback()
+            wdag_runtime_cache[model_id] = previous
+            raise
+    return transitions
 
 # ============================================
 # BATCH PROCESSING
 # ============================================
+def _vital_values(metrics: Dict[str, Any]) -> tuple:
+    """Derive cards from evidence; only fairness/privacy may be unavailable.
+
+    Fairness is 1 - unsigned SPD for bounded favourable-outcome predictions.
+    Security is the mean per-feature in-distribution fraction (1 - OOD), not
+    a claim of adversarial robustness. Raw metrics remain unchanged.
+    """
+    values = {}
+    for name in ("statistical_parity", "psi", "linf", "ood_score", "privacy_score", "shap_importance"):
+        entry = metrics.get(name)
+        if (name in {"statistical_parity", "privacy_score"} and isinstance(entry, dict)
+                and entry.get("availability") in {"NOT_APPLICABLE", "INSUFFICIENT_EVIDENCE"}
+                and entry.get("status") in {"not_applicable", "insufficient_evidence", "no_baseline"}
+                and entry.get("reason")):
+            raw_value = entry.get("value")
+            if raw_value is not None and (
+                entry["availability"] == "NOT_APPLICABLE" or not np.isfinite(raw_value) or not 0 <= raw_value <= 1
+            ):
+                raise ValueError(f"Unavailable measurement contains invalid evidence: {name}")
+            values[name] = None
+            continue
+        if (not isinstance(entry, dict) or entry.get("status") not in {"normal", "warning", "critical"}
+                or entry.get("availability") not in {None, "AVAILABLE"}):
+            raise ValueError(f"Required measurement or compatible baseline unavailable: {name}")
+        value = entry.get("value")
+        if not isinstance(value, (int, float, np.number)) or not np.isfinite(value):
+            raise ValueError(f"Required measurement is not finite: {name}")
+        value = float(value)
+        if value < 0 or (name not in {"psi", "linf"} and value > 1):
+            raise ValueError(f"Required measurement is out of range: {name}")
+        values[name] = value
+    return (
+        1 - values["statistical_parity"] if values["statistical_parity"] is not None else None,
+        # Bounded display index, not a probability: saturates at zero for PSI >= 1.
+        # Raw PSI remains unchanged for thresholds, governance and trend charts.
+        max(0.0, 1 - values["psi"]),
+        1 - values["ood_score"],
+        values["privacy_score"],
+        values["shap_importance"],
+    )
+
+
 def process_batch(
     batch: Dict[str, Any],
     redis_client: Redis,
-    db_conn: psycopg.Connection
+    db_conn: psycopg.Connection,
+    *, raise_errors: bool = False,
 ) -> bool:
     """
     Process one batch from Redis.
     Returns True if successful, False otherwise.
     """
+    model_id = None
+    previous_runtime = None
+    committed = False
     try:
-        batch_id = batch.get("batchId", "unknown")
-        model_id = batch.get("modelId", "unknown")
-        payload = batch.get("payload", [])
-        
-        if not payload:
-            logger.warning(f"[WARN] Empty payload in batch {batch_id}")
-            return True  # Not an error, just empty
-        
+        if not isinstance(batch, dict):
+            raise ValueError('Batch must be an object')
+        model_id, batch_id = batch.get('modelId'), batch.get('batchId')
+        if not all(isinstance(value, str) and value.strip() for value in (model_id, batch_id)):
+            model_id = None
+            raise ValueError('Nonempty modelId and batchId strings required')
+        previous_runtime = copy_runtime(wdag_runtime_cache.get(model_id))
+        payload = batch.get('payload')
+        if not isinstance(payload, list) or not payload or not all(isinstance(event, dict) for event in payload):
+            raise ValueError('Nonempty event-object payload required')
+        identity = {name: batch.get(name, {}) for name in ('modelId','batchId','payload','metadata')}
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':'),
+                                           allow_nan=False).encode('utf-8')).hexdigest()
+        with db_conn.cursor() as cursor:
+            cursor.execute('SELECT payload_hash FROM processed_batches WHERE model_id=%s AND batch_id=%s',
+                           (model_id,batch_id))
+            existing = cursor.fetchone()
+            if existing:
+                if existing[0] != digest:
+                    raise ValueError('Conflicting logical batch identity')
+                # Restore committed state, including a previously ambiguous commit;
+                # do not recalculate metrics, advance history or refresh activity.
+                baseline, metadata = load_model_config(db_conn, model_id)
+                build_engine_and_graph(model_id, baseline, metadata)
+                restore_runtime_state(db_conn, model_id, wdag_runtime_cache[model_id])
+                db_conn.commit()
+                committed = True
+                return True
+            cursor.execute("""SELECT 1 FROM model_vitals WHERE model_id=%s AND batch_id=%s
+                UNION ALL SELECT 1 FROM governance_decisions WHERE model_id=%s AND batch_id=%s LIMIT 1""",
+                (model_id,batch_id,model_id,batch_id))
+            if cursor.fetchone():
+                raise ValueError('Legacy committed identity requires operator reconciliation')
+
         logger.info(f"[INFO] Processing batch {batch_id} (Model: {model_id}, Items: {len(payload)})")
         
       
         baseline, metadata = load_model_config(db_conn, model_id)
         metadata = enrich_metadata_from_batch(metadata, batch)
+        signature = runtime_signature(baseline, metadata)
+        if previous_runtime and previous_runtime.get("signature") != signature:
+            # A changed path/version/config must not reuse an old SHAP bundle.
+            key = _artifact_cache_key(model_id, metadata)
+            model_bundle_cache.pop(key, None)
+            shap_validation_cache.pop(key, None)
 
        
         validate_shap_runtime_config(model_id, metadata)
@@ -913,42 +885,33 @@ def process_batch(
         
         # 2.5. COMPUTE SHAP FROM REAL MODEL ARTIFACT
         shap_result = compute_shap_for_batch(df, metadata, model_id)
+        if not shap_result.get("available"):
+            raise ValueError(f"SHAP measurement unavailable: {shap_result.get('reason')}")
         metadata_with_shap = dict(metadata)
         metadata_with_shap["shap_values"] = shap_result.get("shap_values")
         
         # 3. Build or fetch engine and graph
-        engine, graph, executor = build_engine_and_graph(model_id, baseline, metadata_with_shap)
+        engine, graph, executor = build_engine_and_graph(model_id, baseline, metadata_with_shap, signature=signature)
 
-        # 3.5. SEED PRIOR NODE STATE (cross-batch heartbeat persistence)
-        prior_state = load_node_state(db_conn, model_id)
-        if prior_state:
-            for node_name, node_state in prior_state.items():
-                if node_name in graph.nodes:
-                    # Restore prior status
-                    graph.nodes[node_name].status = node_state["status"]
-                    # Restore last_seen timestamp for heartbeat monitor
-                    last_seen = node_state["last_seen"]
-                    if last_seen.tzinfo is None:
-                        last_seen = last_seen.replace(tzinfo=timezone.utc)
-                    executor.heartbeat.last_seen[node_name] = last_seen
-
-            # Check for timed-out nodes BEFORE processing the batch
-            timed_out_nodes = executor.heartbeat.check_timeouts()
-            if timed_out_nodes:
-                logger.warning(
-                    f"[HEARTBEAT] {len(timed_out_nodes)} node(s) timed out for model {model_id} "
-                    f"(>{executor.heartbeat.timeout}): {timed_out_nodes}"
-                )
-        else:
-            logger.debug(f"[INFO] No prior state to seed for model {model_id} (first batch)")
+        runtime = wdag_runtime_cache[model_id]
+        runtime["domain"] = metadata.get("domain", "standard")
+        if not runtime["restored"]:
+            restore_runtime_state(db_conn, model_id, runtime)
 
         # 4. Execute WDAG
         results = executor.run("Data_Stream", df)
         logger.info(f"[INFO] WDAG execution complete. Status: {results.get('status', 'unknown')}")
+        if results.get("error") or results.get("status") not in {"normal", "warning", "critical"}:
+            raise ValueError("Batch metric evaluation failed in WDAG executor")
         
         # 5. Extract metrics and vitals
-        metrics = results.get("metrics", {})
-        overall_status = results.get("status", "normal")
+        metrics = results.get("metrics")
+        if not isinstance(metrics, dict) or not metrics:
+            raise ValueError("Batch evaluation produced no metric evidence")
+        overall_status = results["status"]
+        fairness, stability, security, privacy, transparency = _vital_values(metrics)
+        metrics["measurement_semantics"] = "vitals_v2"
+        metrics["evaluation_complete"] = fairness is not None and privacy is not None
 
         # Attach structured SHAP details for API/dashboard consumption.
         metrics["shap_feature_importance"] = shap_result.get("feature_importance", {})
@@ -959,44 +922,31 @@ def process_batch(
             "model_version": shap_result.get("model_version", "unknown"),
             "explainer_type": shap_result.get("explainer_type", "unknown"),
         }
-        
-        # Normalize the five vitals with fallbacks
-        fairness = metrics.get("statistical_parity", {}).get("value", 0.85) if isinstance(metrics.get("statistical_parity"), dict) else 0.85
-        stability = 1 - (metrics.get("psi", {}).get("value", 0.08) if isinstance(metrics.get("psi"), dict) else 0.08)
-        security = 0.68 if overall_status != "normal" else 0.95
-        privacy = metrics.get("privacy_score", {}).get("value", 0.90) if isinstance(metrics.get("privacy_score"), dict) else 0.90
-        transparency = metrics.get("shap_importance", {}).get("value", 0.45) if isinstance(metrics.get("shap_importance"), dict) else 0.45
+        event_time = executor.heartbeat.clock()
+        runtime["last_measurement_time"] = event_time.isoformat()
+        metrics["last_measurement_time"] = runtime["last_measurement_time"]
+        metrics["evidence_freshness"] = "current"
+        metrics["_runtime_state"] = runtime_checkpoint(runtime)
         
         # Extract WDAG trace
         wdag_trace_dict = graph.to_dict()
         wdag_trace_json = json.dumps(wdag_trace_dict)
         metrics_json = json.dumps(metrics)
 
-        # --- Digital Judge governance step (fail-safe) ---
-        try:
-            governance_input = {
-                "model_id": model_id,
-                "domain": metadata.get("domain", "standard"),
-                "environment": os.getenv("GUARDRAIL_ENV", "Production"),
-                "threshold_results": metrics,
-                "metrics": metrics,
-                "wdag_status": {"nodes": wdag_trace_dict},
-            }
-            judge = DigitalJudge()
-            decision_dict = judge.judge(governance_input)
-            report_builder = GovernanceReportBuilder()
-            report_dict = report_builder.build(decision_dict, governance_input)
-            logger.info(f"[OK] Digital Judge diagnosis={decision_dict.get('diagnosis')} severity={decision_dict.get('severity')} recommended_action={decision_dict.get('recommended_action')} for batch {batch_id}")
-            _gov_decision_ready = True
-        except Exception as e:
-            logger.error(f"[ERROR] Digital Judge governance step failed for batch {batch_id}: {e}", exc_info=True)
-            _gov_decision_ready = False
-        # --- End Digital Judge governance step ---
-
-        event_time = datetime.now()
+        # Governance is required: any failure rolls back the complete batch.
+        governance_input = {
+            'model_id': model_id, 'domain': metadata.get('domain', 'standard'),
+            'environment': os.getenv('GUARDRAIL_ENV', 'Production'),
+            'threshold_results': metrics, 'metrics': metrics,
+            'wdag_status': {'nodes': wdag_trace_dict},
+        }
+        decision_dict = DigitalJudge().judge(governance_input)
+        report_dict = GovernanceReportBuilder().build(decision_dict, governance_input)
 
         # 6. Insert into TimescaleDB
         cursor = db_conn.cursor()
+        cursor.execute('INSERT INTO processed_batches(model_id,batch_id,payload_hash) VALUES (%s,%s,%s)',
+                       (model_id,batch_id,digest))
         upsert_model_registry(cursor, model_id, metadata)
         
         insert_query = """
@@ -1008,10 +958,10 @@ def process_batch(
         record = (
             event_time,
             model_id,
-            float(fairness),
+            float(fairness) if fairness is not None else None,
             float(stability),
             float(security),
-            float(privacy),
+            float(privacy) if privacy is not None else None,
             float(transparency),
             overall_status,
             wdag_trace_json,
@@ -1026,19 +976,11 @@ def process_batch(
         persist_node_status_history(cursor, event_time, model_id, batch_id, wdag_trace_dict)
         persist_heartbeat_log(cursor, event_time, model_id, wdag_trace_dict)
 
-        # Persist governance decision if the Digital Judge step succeeded
-        if _gov_decision_ready:
-            try:
-                persist_governance_decision(
-                    cursor, event_time, model_id, batch_id,
-                    metadata.get("domain", "standard"),
-                    os.getenv("GUARDRAIL_ENV", "Production"),
-                    decision_dict, report_dict,
-                    wdag_trace_dict, metrics,
-                )
-                logger.info(f"[OK] Governance decision persisted for batch {batch_id} (model_id={model_id})")
-            except Exception as e:
-                logger.error(f"[ERROR] Digital Judge governance step failed for batch {batch_id}: {e}", exc_info=True)
+        persist_governance_decision(
+            cursor, event_time, model_id, batch_id, metadata.get('domain', 'standard'),
+            os.getenv('GUARDRAIL_ENV', 'Production'), decision_dict, report_dict,
+            wdag_trace_dict, metrics,
+        )
 
         if STORE_RAW_EVENTS:
             cursor.execute(
@@ -1050,106 +992,105 @@ def process_batch(
             )
 
         db_conn.commit()
+        committed = True
+        runtime["last_metrics"] = deepcopy(metrics)
         cursor.close()
         
         logger.info(f"[OK] Batch {batch_id} persisted to TimescaleDB. Status: {overall_status}")
         return True
         
-    except ValueError as e:
-        logger.error(f"[ERROR] Validation error in batch: {e}")
-        db_conn.rollback()
+    except Exception as error:
+        # Keep secrets/payload values out of diagnostics; the queue retains evidence.
+        logger.error('Batch did not complete (%s); committed evidence will be checked before retry.', type(error).__name__)
+        try:
+            db_conn.rollback()
+        except psycopg.Error:
+            pass
+        if raise_errors:
+            raise
         return False
-    except psycopg.Error as e:
-        logger.error(f"[ERROR] Database error: {e}")
-        db_conn.rollback()
-        return False
-    except Exception as e:
-        logger.error(f"[ERROR] Unexpected error processing batch {batch_id}: {e}", exc_info=True)
-        db_conn.rollback()
-        return False
+    finally:
+        if not committed and model_id is not None:
+            if previous_runtime is None:
+                wdag_runtime_cache.pop(model_id, None)
+            else:
+                wdag_runtime_cache[model_id] = previous_runtime
 
 # ============================================
 # MAIN WORKER LOOP
 # ============================================
 def main():
-    """
-    Main worker loop:
-    1. Connect to Redis
-    2. Connect to PostgreSQL
-    3. Continuously pull from vitals_queue
-    4. Process and persist
-    5. Handle errors gracefully
-    """
-    logger.info("[START] Worker Auditor starting...")
-    
-    # Connect to Redis
+    """Single owner, recoverable FIFO claims, commit before acknowledgement."""
+    redis_client = db_conn = None
     try:
         redis_client = redis.from_url(REDIS_URL)
         redis_client.ping()
-        logger.info(f"[OK] Connected to Redis: {REDIS_URL}")
-    except Exception as e:
-        logger.error(f"[ERROR] Failed to connect to Redis: {e}")
-        sys.exit(1)
-    
-    # Connect to PostgreSQL
-    try:
         db_conn = get_db_connection()
-        logger.info(f"[OK] Connected to PostgreSQL: {DB_HOST}:{DB_PORT}")
-    except Exception as e:
-        logger.error(f"[ERROR] Failed to connect to PostgreSQL: {e}")
-        sys.exit(1)
-    
-    # Main loop
-    iteration = 0
-    empty_iterations = 0
-    
-    while True:
-        try:
-            iteration += 1
-            
-            # BRPOP with timeout (blocking read from right side of list)
-            result = redis_client.brpop(VITALS_QUEUE, timeout=WORKER_TIMEOUT)
-            
-            if result is None:
-                empty_iterations += 1
-                if empty_iterations % 10 == 0:
-                    logger.debug(f"[WAIT] Queue empty. Waiting... (iteration {iteration})")
-                continue
-            
-            empty_iterations = 0
-            queue_name, batch_json = result
-            
-            # Parse batch
+        with db_conn.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_lock(%s), to_regclass('public.processed_batches')", (WORKER_LOCK_ID,))
+            owner, ledger = cursor.fetchone()
+            if not owner or ledger is None:
+                raise RuntimeError('One worker is permitted; batch-ledger migration must be installed')
+        restore_observed_runtimes(db_conn)
+        db_conn.commit()
+        reload_runtime = False
+        while True:
             try:
-                batch = json.loads(batch_json)
-            except json.JSONDecodeError as e:
-                logger.error(f"[ERROR] Failed to parse batch JSON: {e}")
-                # Send to dead-letter queue
-                redis_client.lpush(DEAD_LETTER_QUEUE, batch_json)
-                continue
-            
-            # Process batch
-            success = process_batch(batch, redis_client, db_conn)
-            
-            if not success:
-                logger.warning(f"[WARN] Batch processing failed. Sending to dead-letter queue.")
-                redis_client.lpush(DEAD_LETTER_QUEUE, batch_json)
-        
-        except KeyboardInterrupt:
-            logger.info("\n[STOP] Received SIGINT. Shutting down gracefully...")
-            break
-        except Exception as e:
-            logger.error(f"[ERROR] Unexpected error in main loop: {e}", exc_info=True)
-            time.sleep(5)  # Back off before retry
-            continue
-    
-    # Cleanup
-    try:
-        db_conn.close()
-        redis_client.close()
-        logger.info("[OK] Worker shut down gracefully")
-    except Exception as e:
-        logger.error(f"[WARN] Error during shutdown: {e}")
+                # Prove this same owning DB session is alive before any claim.
+                with db_conn.cursor() as cursor:
+                    cursor.execute('SELECT 1')
+                db_conn.commit()
+                if reload_runtime:
+                    restore_observed_runtimes(db_conn)
+                    db_conn.commit()
+                    reload_runtime = False
+                check_idle_heartbeats(db_conn)
+                raw = redis_client.lindex(PROCESSING_QUEUE, -1)
+                if raw is None:
+                    raw = redis_client.blmove(VITALS_QUEUE, PROCESSING_QUEUE, WORKER_TIMEOUT,
+                                              src='RIGHT', dest='LEFT')
+                if raw is None:
+                    continue
+                try:
+                    batch = json.loads(raw)
+                    process_batch(batch, redis_client, db_conn, raise_errors=True)
+                except (ValueError, GuardrailException):
+                    # Atomic terminal transfer: failed destination write leaves source.
+                    moved = redis_client.eval("""
+                        if redis.call('LINDEX', KEYS[1], -1) ~= ARGV[1] then return 0 end
+                        redis.call('LPUSH', KEYS[2], ARGV[1])
+                        redis.call('RPOP', KEYS[1])
+                        return 1
+                    """, 2, PROCESSING_QUEUE, DEAD_LETTER_QUEUE, raw)
+                    if moved != 1:
+                        raise RuntimeError('In-flight ownership mismatch')
+                    logger.warning('Permanent batch failure transferred to dead-letter queue for review.')
+                    continue
+                if redis_client.lrem(PROCESSING_QUEUE, -1, raw) != 1:
+                    raise RuntimeError('Acknowledgement mismatch; inspect in-flight state')
+            except (redis.RedisError, psycopg.Error, RuntimeError, TypeError) as error:
+                logger.error('Worker operation failed (%s); in-flight work retained; retrying in five seconds.', type(error).__name__)
+                if getattr(db_conn, 'closed', False) or getattr(db_conn, 'broken', False):
+                    # A lost DB session also loses ownership. Exit; never claim/recover
+                    # again without reacquiring the single-worker lock on restart.
+                    return 1
+                try:
+                    db_conn.rollback()
+                except psycopg.Error:
+                    return 1
+                reload_runtime = True
+                time.sleep(5)
+    except KeyboardInterrupt:
+        logger.info('Worker stopped; unacknowledged claims remain recoverable.')
+    except Exception as error:
+        logger.error('Worker cannot start (%s); verify ownership, database migration and service configuration.', type(error).__name__)
+        return 1
+    finally:
+        if db_conn is not None:
+            db_conn.close()
+        if redis_client is not None:
+            redis_client.close()
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,5 +1,7 @@
 # Python
 venv/
+.venv/
+.pytest_cache/
 __pycache__/
 *.pyc
 
@@ -8,7 +10,6 @@ __pycache__/
 
 # Node
 node_modules/
-package-lock.json
 
 # Build
 dist/
@@ -16,6 +17,9 @@ build/
 
 # Logs
 *.log
+
+# Local npm pack outputs (an already tracked archive remains tracked).
+/guardrails-sdk-*.tgz
 
 # Python packaging
 *.egg-info/

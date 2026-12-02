@@ -103,7 +103,8 @@ def test_compute_batch_without_fairness():
     result = engine.compute_batch(sample_dataframe())
 
     assert result["overall_status"] in ["normal", "warning", "critical"]
-    assert "statistical_parity" not in result["metrics"]
+    assert result["metrics"]["statistical_parity"]["value"] is None
+    assert result["metrics"]["statistical_parity"]["availability"] == "NOT_APPLICABLE"
 
 
 # ----------------------------------

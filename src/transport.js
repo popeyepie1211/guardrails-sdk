@@ -1,5 +1,6 @@
 // src/transport.js
 import axios from 'axios';
+import { v4 as uuidv4 } from 'uuid';
 import { DEFAULT_MAX_RETRIES, DEFAULT_REQUEST_TIMEOUT_MS, SDK_VERSION } from './constants.js';
 
 export class Transport {
@@ -32,7 +33,7 @@ export class Transport {
    */
   async sendBatch(batch) {
     const envelope = {
-      batchId: Date.now().toString(36),
+      batchId: uuidv4(),
       modelId: this.modelId,
       sdkVersion: SDK_VERSION,
       sentAt: new Date().toISOString(),

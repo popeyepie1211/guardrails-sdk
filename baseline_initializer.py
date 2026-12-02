@@ -25,6 +25,8 @@ Outputs:
 import json
 import os
 import argparse
+from contextlib import contextmanager
+from guardrail_ai.core.database import connect_database
 import logging
 import pandas as pd
 import numpy as np
@@ -48,11 +50,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-DB_USER = os.getenv('DB_USER', 'postgres')
-DB_PASSWORD = os.getenv('DB_PASSWORD', 'password')
-DB_HOST = os.getenv('DB_HOST', '127.0.0.1')
-DB_PORT = os.getenv('DB_PORT', '5432')
-DB_NAME = os.getenv('DB_NAME', 'postgres')
 
 # ============================================
 # BASELINE COMPUTATION
@@ -60,154 +57,95 @@ DB_NAME = os.getenv('DB_NAME', 'postgres')
 def compute_baseline(
     df: pd.DataFrame,
     metadata: Dict[str, Any],
-    window_size: int = 100
+    window_size: int = 100,
 ) -> Dict[str, Any]:
+    """Measure historical windows using the same raw metrics and SHAP as runtime.
+
+    Unavailable summaries keep mean/std keys, set to None, with a reason. No
+    stored deployment baseline is updated by this function. A local explainer
+    cache avoids sharing stale baseline artifacts with the worker's cache.
     """
-    Compute baseline statistics from historical data.
-    
-    Splits data into windows and computes each metric repeatedly,
-    then aggregates mean and std.
-    
-    Args:
-        df: Historical dataset
-        metadata: Model metadata with feature/prediction columns
-        window_size: Size of each window for metric computation
-    
-    Returns:
-        Baseline summary with mean and std for all vitals
-    """
-    baseline_summary = {}
-    
-    feature_cols = metadata.get("feature_columns", [])
-    pred_col = metadata.get("prediction_column", "prediction")
-    numerical_features = metadata.get("numerical_features", [])
-    categorical_features = metadata.get("categorical_features", [])
+    from guardrail_ai.core.validator import Validator
+    from guardrail_ai.metrics.transparency import compute_shap_for_batch
+
+    if not isinstance(df, pd.DataFrame) or df.empty or window_size <= 0:
+        raise ValueError("A nonempty historical frame and positive window size are required")
+    feature_cols = metadata["feature_columns"]
+    pred_col = metadata["prediction_column"]
+    numerical_features = metadata["numerical_features"]
     protected_attrs = metadata.get("protected_attributes")
     quasi_ids = metadata.get("quasi_identifier_columns", [])
-    
-    logger.info(f"📊 Computing baseline from {len(df)} historical records...")
-    
-    # Split into windows
-    metrics_history = {
-        "gini": [],
-        "psi": [],
-        "linf": [],
-        "ood_score": [],
-        "privacy_score": [],
-        "shap_importance": [],
-    }
-    
-    if protected_attrs:
-        metrics_history["statistical_parity"] = []
-    
-    # Process windows
-    num_windows = max(1, len(df) // window_size)
-    for i in range(num_windows):
-        start_idx = i * window_size
-        end_idx = min((i + 1) * window_size, len(df))
-        window_df = df.iloc[start_idx:end_idx].copy()
-        
-        if len(window_df) < 10:  # Skip tiny windows
-            continue
-        
-        # Gini
-        preds = window_df[pred_col].values
-        try:
-            gini_val = GiniCoefficient.compute(preds)
-            metrics_history["gini"].append(gini_val)
-        except Exception as e:
-            logger.warning(f"⚠️  Gini computation failed: {e}")
-        
-        # Privacy Score
-        try:
-            privacy_val = PrivacyScore.compute(window_df, quasi_ids)
-            metrics_history["privacy_score"].append(privacy_val)
-        except Exception as e:
-            logger.warning(f"⚠️  Privacy score computation failed: {e}")
-        
-        # PSI (Population Stability Index)
-               # PSI (Population Stability Index)
-        # Compare each window against the full historical/reference distribution.
-        # Do not use a constant mean array because that creates degenerate bins
-        # and inflates baseline PSI.
-        psi_values = []
-        for col in numerical_features:
-            try:
-                expected = df[col].dropna().values
-                actual = window_df[col].dropna().values
+    fairness_applicable = metadata["prediction_type"] in {"binary", "probability"} and bool(protected_attrs)
+    Validator.validate_batch(
+        df, feature_cols, pred_col, protected_attrs if fairness_applicable else None, quasi_ids,
+        numerical_features, metadata["categorical_features"], metadata["domain"],
+        allow_insufficient_optional_evidence=True,
+    )
+    if not np.isfinite(df[numerical_features + [pred_col]].to_numpy(dtype=float)).all():
+        raise ValueError("Historical numerical features and predictions must be finite")
 
-                if len(expected) == 0 or len(actual) == 0:
-                    continue
+    histories = {name: [] for name in (
+        "gini", "psi", "linf", "ood_score", "privacy_score", "shap_importance",
+    )}
+    if fairness_applicable:
+        histories["statistical_parity"] = []
+    reasons = {}
+    bundle_cache = {}
 
-                psi_val = PSI.compute_psi(expected, actual)
-                psi_values.append(psi_val)
-            except Exception as e:
-                logger.warning(f"⚠️  PSI computation for {col} failed: {e}")
-        if psi_values:
-            metrics_history["psi"].append(np.mean(psi_values))
-        
-        # Security (L∞ + OOD)
-        linf_values = []
-        ood_values = []
-        for col in numerical_features:
-            try:
-                expected = df[col].dropna().values
-                actual = window_df[col].dropna().values
-
-                if len(expected) == 0 or len(actual) == 0:
-                    continue
-
-                sec = Security.compute(expected, actual)
-                linf_values.append(sec.get("linf", 0))
-                ood_values.append(sec.get("ood_score", 0))
-            except Exception as e:
-                logger.warning(f"⚠️  Security computation for {col} failed: {e}")
-        if linf_values:
-            metrics_history["linf"].append(np.mean(linf_values))
-        if ood_values:
-            metrics_history["ood_score"].append(np.mean(ood_values))
-        
-        # SHAP (now computed dynamically in worker_auditor.py)
-        # Baseline aggregates SHAP results from actual worker batches
-        # For baseline initialization, use placeholder until worker provides real data
-        metrics_history["shap_importance"].append(0.5)
-        
-        # Statistical Parity (if fairness enabled)
-        if protected_attrs:
-            try:
-                sp_val = StatisticalParity.compute(
-                    df=window_df,
-                    prediction_column=pred_col,
-                    protected_attributes=protected_attrs
-                )
-                metrics_history["statistical_parity"].append(sp_val)
-            except Exception as e:
-                logger.warning(f"⚠️  Statistical parity computation failed: {e}")
-    
-    # Aggregate: compute mean and std
-    for metric_name, values in metrics_history.items():
-        if values:
-            baseline_summary[metric_name] = {
-                "mean": float(np.mean(values)),
-                "std": float(np.std(values)) if len(values) > 1 else 0.01
-            }
-            logger.info(f"  {metric_name}: mean={baseline_summary[metric_name]['mean']:.4f}, std={baseline_summary[metric_name]['std']:.4f}")
+    def record(name, value):
+        if value is None:
+            reasons[name] = "Insufficient measurement evidence in historical windows"
+        elif not np.isfinite(value):
+            raise ValueError(f"Non-finite historical metric: {name}")
         else:
-            logger.warning(f"  {metric_name}: No valid values, using defaults")
-            baseline_summary[metric_name] = {"mean": 0.5, "std": 0.1}
-    
-    numerical_distributions = {}
+            histories[name].append(float(value))
 
-    for col in numerical_features:
-        if col in df.columns:
-            values = df[col].dropna().values
-            numerical_distributions[col] = values.tolist()
+    for start in range(0, len(df), window_size):
+        window = df.iloc[start:start + window_size].copy()
+        if len(window) < 10:  # Preserve the existing minimum historical window.
+            continue
+        record("gini", GiniCoefficient.compute(window[pred_col].to_numpy()))
+        record("privacy_score", PrivacyScore.compute(window, quasi_ids) if quasi_ids else None)
+        if fairness_applicable:
+            record("statistical_parity", StatisticalParity.compute(window, pred_col, protected_attrs))
 
+        psi_values, linf_values, ood_values = [], [], []
+        for column in numerical_features:
+            expected = df[column].to_numpy()
+            actual = window[column].to_numpy()
+            psi_values.append(PSI.compute_psi(expected, actual))
+            security = Security.compute(expected, actual)
+            linf_values.append(security["linf"])
+            ood_values.append(security["ood_score"])
+        record("psi", np.mean(psi_values) if psi_values else None)
+        record("linf", np.mean(linf_values) if linf_values else None)
+        record("ood_score", np.mean(ood_values) if ood_values else None)
+
+        shap_result = compute_shap_for_batch(
+            window, metadata, "historical-baseline", bundle_cache=bundle_cache,
+        )
+        if shap_result["available"]:
+            record("shap_importance", shap_result["score"])
+        else:
+            reasons["shap_importance"] = shap_result["reason"]
+
+    summary = {}
+    for name, values in histories.items():
+        if values and name not in reasons:
+            summary[name] = {"mean": float(np.mean(values)), "std": float(np.std(values))}
+        else:
+            reason = reasons.get(name, "Insufficient historical samples")
+            summary[name] = {"mean": None, "std": None, "status": "unavailable", "reason": reason}
+            logger.warning("Historical %s baseline unavailable: %s", name, reason)
+    summary["shap_importance"]["semantics"] = SHAPExplainability.SEMANTICS
+    if not fairness_applicable:
+        summary["statistical_parity"] = {"mean": None, "std": None, "status": "unavailable",
+            "availability": "NOT_APPLICABLE", "reason": "SPD requires bounded favourable outcomes and configured protected groups"}
+    if not quasi_ids:
+        summary["privacy_score"].update(availability="NOT_APPLICABLE", reason="No quasi-identifiers configured")
     return {
-        "baseline_summary": baseline_summary,
-        "distributions": {
-            "numerical": numerical_distributions
-        }
+        "baseline_summary": summary,
+        "distributions": {"numerical": {column: df[column].tolist() for column in numerical_features}},
     }
 
 # ============================================
@@ -235,7 +173,7 @@ def build_metadata(
         "numerical_features": numerical_features,
         "categorical_features": categorical_features,
         "protected_attributes": protected_attributes,
-        "quasi_identifier_columns": quasi_identifier_columns or categorical_features,
+        "quasi_identifier_columns": categorical_features if quasi_identifier_columns is None else quasi_identifier_columns,
     }
     
     logger.info(f"✅ Built metadata for domain={domain}, prediction_type={prediction_type}, features={len(feature_columns)}")
@@ -267,70 +205,54 @@ def save_baseline(
     logger.info(f"✅ Metadata saved to {metadata_path}")
 
 
-def save_baseline_to_db(
-    model_id: str,
-    model_name: str,
-    domain: str,
-    version: str,
-    baseline: Dict[str, Any],
-    metadata: Dict[str, Any],
-    api_key_hash: Optional[str] = None,
-) -> None:
-    """Persist baseline, metadata, and an optional API-key hash atomically."""
-    conn = psycopg.connect(
-        user=DB_USER,
-        password=DB_PASSWORD,
-        host=DB_HOST,
-        port=DB_PORT,
-        dbname=DB_NAME
-    )
+class DuplicateRegistrationError(ValueError):
+    """A model ID is already registered or currently being registered."""
+
+
+@contextmanager
+def registration_transaction(model_id, connection=None):
+    """Hold only a per-model advisory lock; uniqueness remains the final guard."""
+    owned = connection is None
+    conn = connect_database() if owned else connection
     try:
         with conn.cursor() as cursor:
-            cursor.execute(
-                """
-                INSERT INTO models (model_id, model_name, domain)
-                VALUES (%s, %s, %s)
-                ON CONFLICT (model_id)
-                DO UPDATE SET
-                    model_name = EXCLUDED.model_name,
-                    domain = EXCLUDED.domain,
-                    updated_at = NOW();
-                """,
-                (model_id, model_name, domain),
-            )
-
-            cursor.execute(
-                """
-                INSERT INTO model_baselines (model_id, baseline, metadata, version)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (model_id)
-                DO UPDATE SET
-                    baseline = EXCLUDED.baseline,
-                    metadata = EXCLUDED.metadata,
-                    version = EXCLUDED.version,
-                    updated_at = NOW();
-                """,
-                (model_id, json.dumps(baseline), json.dumps(metadata), version),
-            )
-
-            if api_key_hash is not None:
-                cursor.execute(
-                    """
-                    INSERT INTO model_api_keys (model_id, api_key_hash)
-                    VALUES (%s, %s)
-                    ON CONFLICT (model_id)
-                    DO NOTHING;
-                    """,
-                    (model_id, api_key_hash),
-                )
-                if cursor.rowcount != 1:
-                    raise RuntimeError(
-                        f"An API key already exists for model_id {model_id!r}."
-                    )
-        conn.commit()
-        logger.info("✅ Baseline and metadata upserted into PostgreSQL")
+            cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))", (model_id,))
+            if not cursor.fetchone()[0]:
+                raise DuplicateRegistrationError('Model ID is registered or registration is in progress.')
+            cursor.execute("""SELECT EXISTS(SELECT 1 FROM models WHERE model_id=%s)
+                OR EXISTS(SELECT 1 FROM model_baselines WHERE model_id=%s)
+                OR EXISTS(SELECT 1 FROM model_api_keys WHERE model_id=%s)""", (model_id,)*3)
+            if cursor.fetchone()[0]:
+                raise DuplicateRegistrationError('Model ID is already registered.')
+        yield conn
+        if owned:
+            conn.commit()
+    except Exception:
+        if owned:
+            conn.rollback()
+        raise
     finally:
-        conn.close()
+        if owned:
+            conn.close()
+
+
+def save_baseline_to_db(
+    model_id: str, model_name: str, domain: str, version: str,
+    baseline: Dict[str, Any], metadata: Dict[str, Any],
+    api_key_hash: Optional[str] = None, *, connection=None,
+) -> None:
+    """Insert registration atomically, never replace an existing model or key."""
+    with registration_transaction(model_id, connection) as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("INSERT INTO models (model_id,model_name,domain) VALUES (%s,%s,%s)",
+                           (model_id,model_name,domain))
+            cursor.execute("""INSERT INTO model_baselines(model_id,baseline,metadata,version)
+                VALUES (%s,%s,%s,%s)""",
+                (model_id,json.dumps(baseline,allow_nan=False),json.dumps(metadata,allow_nan=False),version))
+            if api_key_hash is not None:
+                cursor.execute("INSERT INTO model_api_keys(model_id,api_key_hash) VALUES (%s,%s)",
+                               (model_id,api_key_hash))
+
 
 # ============================================
 # CLI

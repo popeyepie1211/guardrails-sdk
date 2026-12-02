@@ -17,7 +17,7 @@ from guardrail_ai import metrics
 from guardrail_ai.core.persistence import PersistenceManager
 from guardrail_ai.core.validator import Validator
 from guardrail_ai.core.threshold import ThresholdEvaluator
-from guardrail_ai.core.exceptions import GuardrailException
+from guardrail_ai.core.exceptions import GuardrailException, MetricComputationError
 from guardrail_ai.metrics.fairness import StatisticalParity, GiniCoefficient
 from guardrail_ai.metrics.privacy import PrivacyScore
 from guardrail_ai.metrics.stability import PSI
@@ -36,8 +36,9 @@ class VitalsEngine:
         "psi": "upper",
         "linf": "upper",
         "ood_score": "upper",
-        "privacy_score": "upper",
-        "shap_importance": "upper",
+        "privacy_score": "lower",
+        # Attribution spread can change in either direction; it is not quality.
+        "shap_importance": "two-sided",
     }
 
     def __init__(self, baseline: Dict[str, Any], metadata: Dict[str, Any]) -> None:
@@ -56,14 +57,19 @@ class VitalsEngine:
         self.domain = self.metadata["domain"]
         self.numerical_features = self.metadata["numerical_features"]
         self.categorical_features = self.metadata["categorical_features"]
+        self.quasi_identifier_columns = self.metadata.get("quasi_identifier_columns", [])
 
         # Determine if fairness is enabled
-        self.fairness_enabled = self.metadata.get("protected_attributes") is not None
+        self.fairness_enabled = (
+            self.prediction_type in {"binary", "probability"}
+            and self.metadata.get("protected_attributes") is not None
+        )
 
         # Validate baseline dynamically
         Validator.validate_baseline(
             self.baseline,
             fairness_enabled=self.fairness_enabled,
+            allow_optional_metric_baselines=True,
         )
         self.persistence = PersistenceManager()
     # -----------------------------
@@ -89,14 +95,9 @@ class VitalsEngine:
             raise GuardrailException("'prediction_column' must be a string.")
 
         # Metadata for privacy score
-        if "quasi_identifier_columns" not in self.metadata:
-            raise GuardrailException("Missing 'quasi_identifier_columns' in metadata.")
-
-        if not isinstance(self.metadata["quasi_identifier_columns"], list):
+        if not isinstance(self.metadata.get("quasi_identifier_columns", []), list):
             raise GuardrailException("'quasi_identifier_columns' must be a list.")
 
-        if len(self.metadata["quasi_identifier_columns"]) == 0:
-            raise GuardrailException("'quasi_identifier_columns' cannot be empty.")
         # prediction type validation
         valid_types = ["probability", "binary", "multiclass", "regression"]
 
@@ -145,17 +146,21 @@ class VitalsEngine:
         df=df,
         feature_columns=self.metadata["feature_columns"],
         prediction_column=self.metadata["prediction_column"],
-        protected_attributes=self.metadata.get("protected_attributes"),
-        quasi_identifier_columns=self.metadata["quasi_identifier_columns"],
+        protected_attributes=self.metadata.get("protected_attributes") if self.fairness_enabled else None,
+        quasi_identifier_columns=self.quasi_identifier_columns,
         numerical_features=self.metadata["numerical_features"],
         categorical_features=self.metadata["categorical_features"],
         domain=self.domain,
+        allow_insufficient_optional_evidence=True,
         )
 
     # -----------------------------
     # Compute Metrics
     # -----------------------------
-        metrics = self._compute_metrics(df)
+        try:
+            metrics = self._compute_metrics(df)
+        except Exception as error:
+            raise MetricComputationError(f"ERROR: metric computation failed: {error}") from error
 
     # -----------------------------
     # Apply Thresholds
@@ -165,27 +170,57 @@ class VitalsEngine:
 
         for metric_name, value in metrics.items():
 
-        # Skip fairness if disabled
-            if metric_name == "statistical_parity" and not self.fairness_enabled:
-               continue
-
         # Graceful failure for missing valid baseline data
             if value is None:
+                availability = "INSUFFICIENT_EVIDENCE"
+                reason = "Required observations or numerical reference distributions are unavailable"
+                if metric_name == "statistical_parity":
+                    if not self.fairness_enabled:
+                        availability = "NOT_APPLICABLE"
+                        reason = "SPD requires binary/probability favourable outcomes and configured protected groups"
+                    else:
+                        reason = "Fewer than two comparable protected groups or incomplete group observations"
+                elif metric_name == "privacy_score":
+                    if not self.quasi_identifier_columns:
+                        availability = "NOT_APPLICABLE"
+                        reason = "No quasi-identifiers configured; privacy proxy is not applicable"
+                    else:
+                        reason = "Privacy requires at least two records with complete quasi-identifier observations"
                 evaluated[metric_name] = {
                 "value": None,
-                "status": "no_baseline"
+                "status": availability.lower(),
+                "availability": availability,
+                "reason": reason,
             }
                 continue
+
+            if not np.isscalar(value) or not np.isfinite(value):
+                raise MetricComputationError(f"Non-finite or invalid metric: {metric_name}")
 
         # SAFE baseline access
             if metric_name not in self.baseline["baseline_summary"]:
                 evaluated[metric_name] = {
                 "value": value,
-                "status": "no_baseline"
+                "status": "no_baseline",
+                "availability": "INSUFFICIENT_EVIDENCE",
+                "reason": "Compatible historical baseline is unavailable",
             }
                 continue
 
             baseline_metric = self.baseline["baseline_summary"][metric_name]
+            if (baseline_metric.get("status") == "unavailable"
+                    or (metric_name == "shap_importance"
+                        and baseline_metric.get("semantics") != SHAPExplainability.SEMANTICS)):
+                evaluated[metric_name] = {
+                    "value": float(value),
+                    "status": "no_baseline",
+                    "availability": "INSUFFICIENT_EVIDENCE",
+                    "reason": baseline_metric.get("reason") or (
+                        "Incompatible SHAP baseline; recompute using current attribution semantics"
+                        if metric_name == "shap_importance" else f"Compatible {metric_name} baseline is unavailable"
+                    ),
+                }
+                continue
             mean = baseline_metric["mean"]
             std = baseline_metric["std"]
 
@@ -203,16 +238,17 @@ class VitalsEngine:
             
         )
 
+            result["availability"] = "AVAILABLE"
             evaluated[metric_name] = result
 
             if result["status"] == "critical":
                overall_status = "critical"
             elif result["status"] == "warning" and overall_status != "critical":
                overall_status = "warning"
-            self.persistence.save_metric_status(
-              metric_name,
-              result["status"]
-)        
+        # Publish history only after the entire engine evaluation succeeds.
+        for metric_name, result in evaluated.items():
+            if result.get("status") in {"normal", "warning", "critical"}:
+                self.persistence.save_metric_status(metric_name, result["status"])
        
         return {
         "metrics": evaluated,
@@ -249,6 +285,12 @@ class VitalsEngine:
     def _compute_metrics(self, df: pd.DataFrame) -> Dict[str, float]:
 
         metrics = {}
+        for column in self.metadata["numerical_features"] + [self.metadata["prediction_column"]]:
+            if not np.isfinite(df[column].to_numpy(dtype=float)).all():
+                raise MetricComputationError(f"Non-finite numerical data in {column}")
+        predictions = df[self.metadata["prediction_column"]].to_numpy(dtype=float)
+        if self.prediction_type in {"binary", "probability"} and np.any((predictions < 0) | (predictions > 1)):
+            raise MetricComputationError("Binary/probability predictions must be bounded in [0, 1]")
 
     # -----------------------------
     # Fairness (Optional)
@@ -259,6 +301,8 @@ class VitalsEngine:
             prediction_column=self.metadata["prediction_column"],
             protected_attributes=self.metadata["protected_attributes"],
         )
+        else:
+            metrics["statistical_parity"] = None
 
     # -----------------------------
     # Predictions
@@ -275,8 +319,8 @@ class VitalsEngine:
     # -----------------------------
         metrics["privacy_score"] = PrivacyScore.compute(
         df,
-        self.metadata["quasi_identifier_columns"]
-    )
+        self.quasi_identifier_columns
+    ) if self.quasi_identifier_columns else None
 
     # -----------------------------
     # PSI (numerical features)
@@ -297,7 +341,8 @@ class VitalsEngine:
                expected = pd.to_numeric(pd.Series(expected), errors="coerce").dropna().values
             
             if expected is None or len(expected) == 0:
-                continue
+                psi_values = []
+                break
 
             if len(actual) == 0:
                 continue
@@ -319,12 +364,12 @@ class VitalsEngine:
                expected = pd.to_numeric(pd.Series(expected), errors="coerce").dropna().values
             
             if expected is None or len(expected) == 0:
-                continue
+                linf_values = []
+                break
                 
             if len(actual) == 0:
                 continue
-            std = np.std(expected) + 1e-6
-            linf = np.max(np.abs(actual - np.mean(expected))) / std
+            linf = Security.linf_norm(expected, actual)
             linf_values.append(linf)
 
         metrics["linf"] = float(np.mean(linf_values)) if linf_values else None
@@ -343,16 +388,13 @@ class VitalsEngine:
                 expected = pd.to_numeric(pd.Series(expected), errors="coerce").dropna().values
 
             if expected is None or len(expected) == 0:
-                continue
+                ood_values = []
+                break
 
             if len(actual) == 0:
                 continue
 
-            mean = np.mean(expected)
-            std = np.std(expected) + 1e-6
-
-            z_scores = np.abs((actual - mean) / std)
-            ood_ratio = np.mean(z_scores > 3)  # % outliers
+            ood_ratio = Security.ood_score(expected, actual)
 
             ood_values.append(ood_ratio)
 
@@ -366,6 +408,6 @@ class VitalsEngine:
         if shap_values is not None:
             metrics["shap_importance"] = SHAPExplainability.compute(shap_values)
         else:
-            metrics["shap_importance"] = 0.0
+            metrics["shap_importance"] = None
 
         return metrics

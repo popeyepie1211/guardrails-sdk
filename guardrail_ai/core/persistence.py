@@ -16,6 +16,7 @@ class PersistenceManager:
     # -----------------------------
     def save_metric_status(self, metric_name: str, status: str) -> None:
         self.metric_history[metric_name].append(status)
+        self.metric_history[metric_name][:] = self.metric_history[metric_name][-5:]
 
     # -----------------------------
     # Get recent history

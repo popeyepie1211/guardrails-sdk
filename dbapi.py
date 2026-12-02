@@ -1,4 +1,4 @@
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, status
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Form, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 import psycopg
 from psycopg.rows import dict_row
@@ -8,7 +8,13 @@ import os
 import sys
 import logging
 import shutil
-import tempfile
+import hmac
+import numpy as np
+from starlette.responses import JSONResponse
+from guardrail_ai.core.database import connect_database
+from guardrail_ai.core.validator import Validator
+from guardrail_ai.core.vitals_engine import VitalsEngine
+from guardrail_ai.metrics.transparency import compute_shap_for_batch, _get_model_bundle, SHAPExplainability
 import pandas as pd
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
@@ -27,6 +33,8 @@ from baseline_initializer import (
     compute_baseline,
     build_metadata,
     save_baseline_to_db,
+    registration_transaction,
+    DuplicateRegistrationError,
 )
 
 # ---------------------------------------------------------------------------
@@ -36,11 +44,11 @@ from guardrail_ai.core.artifact_storage import (
     save_model_artifact,
     save_preprocessor_artifact,
     save_background_artifact,
-    get_artifact_paths,
     ArtifactStorageError,
-    ArtifactValidationError,
-    ArtifactSizeError,
     ArtifactPathError,
+    _sanitize_component,
+    ARTIFACT_STORAGE_ROOT,
+    MAX_ARTIFACT_SIZE_MB,
 )
 from guardrail_ai.core.api_keys import generate_api_key, hash_api_key
 
@@ -53,6 +61,65 @@ _VALID_PREDICTION_TYPES = {"probability", "binary", "multiclass", "regression"}
 app = FastAPI(title="Guardrails Governance API")
 
 
+def _require_registration_authorization(headers):
+    expected = os.getenv('GUARDRAIL_REGISTRATION_TOKEN')
+    if not expected or not expected.strip():
+        raise HTTPException(503, 'Registration authorization is not configured.')
+    if not hmac.compare_digest(headers.get(b'authorization', b''), b'Bearer ' + expected.encode('utf-8')):
+        raise HTTPException(401, 'Trusted operator authorization required.')
+
+
+def authorize_registration(request: Request):
+    # Route-level guard also protects future mounts/path configuration changes.
+    _require_registration_authorization(dict(request.scope.get('headers', [])))
+
+
+class RegistrationBoundary:
+    """Authorize before FastAPI parses multipart bodies; bound streamed uploads."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get('path', '').removeprefix(scope.get('root_path', ''))
+        if scope['type'] != 'http' or path.rstrip('/') != '/api/models/register':
+            return await self.app(scope, receive, send)
+        headers = dict(scope.get('headers', []))
+        try:
+            _require_registration_authorization(headers)
+        except HTTPException as error:
+            return await JSONResponse({'detail': error.detail}, error.status_code)(scope, receive, send)
+        try:
+            limit = int(os.getenv('MAX_REGISTRATION_REQUEST_MB', '100')) * 1024 * 1024
+            if limit <= 0:
+                raise ValueError()
+            length = int(headers.get(b'content-length', b'0'))
+            if length < 0:
+                raise ValueError()
+        except ValueError:
+            return await JSONResponse({'detail': 'Invalid registration request size configuration or header.'}, 400)(scope, receive, send)
+        if length > limit:
+            return await JSONResponse({'detail': 'Registration request exceeds upload limit.'}, 413)(scope, receive, send)
+        consumed = 0
+
+        async def bounded_receive():
+            nonlocal consumed
+            message = await receive()
+            consumed += len(message.get('body', b''))
+            if consumed > limit:
+                raise HTTPException(413, 'Registration request exceeds upload limit.')
+            return message
+
+        async def private_response(message):
+            if message['type'] == 'http.response.start':
+                message['headers'] = list(message.get('headers', [])) + [(b'cache-control', b'no-store')]
+            await send(message)
+
+        await self.app(scope, bounded_receive, private_response)
+
+
+app.add_middleware(RegistrationBoundary)
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173"], 
@@ -62,13 +129,7 @@ app.add_middleware(
 )
 
 def get_db_connection():
-    return psycopg.connect(
-        user="postgres",
-        password="password",
-        host="127.0.0.1",
-        port="5432",
-        dbname="postgres"
-    )
+    return connect_database()
 
 @app.get("/health")
 def health_check():
@@ -81,7 +142,19 @@ def health_check():
         conn.close()
         return {"status": "healthy", "timestamp": datetime.now().isoformat()}
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"Unhealthy: {str(e)}")
+        raise HTTPException(status_code=503, detail="Database unavailable; check server configuration.")
+
+def _parse_vitals_record(result):
+    """Keep nullable card values and their JSON availability evidence intact."""
+    record = dict(result)
+    for field in ("metrics", "wdag_trace"):
+        if isinstance(record.get(field), str):
+            try:
+                record[field] = json.loads(record[field])
+            except (ValueError, TypeError):
+                pass
+    return record
+
 
 @app.get("/api/vitals/latest")
 def get_latest_vitals(model_id: Optional[str] = Query(None)):
@@ -119,23 +192,10 @@ def get_latest_vitals(model_id: Optional[str] = Query(None)):
         if not result:
             return {"status": "no_data"}
         
-        # Ensure wdag_trace and metrics are parsed JSON
-        record = dict(result)
-        if isinstance(record.get("wdag_trace"), str):
-            try:
-                record["wdag_trace"] = json.loads(record["wdag_trace"])
-            except:
-                pass
-        if isinstance(record.get("metrics"), str):
-            try:
-                record["metrics"] = json.loads(record["metrics"])
-            except:
-                pass
-        
-        return record
+        return _parse_vitals_record(result)
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 @app.get("/api/vitals/history")
 def get_vitals_history(
@@ -162,7 +222,7 @@ def get_vitals_history(
         
         if model_id:
             query = """
-                SELECT time, model_id, fairness, stability, security, privacy, transparency, status, sample_size
+                SELECT time, model_id, fairness, stability, security, privacy, transparency, status, sample_size, metrics
                 FROM model_vitals 
                 WHERE model_id = %s AND time >= %s
                 ORDER BY time DESC 
@@ -171,7 +231,7 @@ def get_vitals_history(
             cursor.execute(query, (model_id, cutoff_time, limit))
         else:
             query = """
-                SELECT time, model_id, fairness, stability, security, privacy, transparency, status, sample_size
+                SELECT time, model_id, fairness, stability, security, privacy, transparency, status, sample_size, metrics
                 FROM model_vitals 
                 WHERE time >= %s
                 ORDER BY time DESC 
@@ -183,10 +243,10 @@ def get_vitals_history(
         cursor.close()
         conn.close()
         
-        return [dict(row) for row in results]
+        return [_parse_vitals_record(row) for row in results]
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 @app.get("/api/models")
 def list_models():
@@ -213,11 +273,12 @@ def list_models():
                 v.stability,
                 v.security,
                 v.privacy,
-                v.transparency
+                v.transparency,
+                v.metrics
             FROM all_models am
             LEFT JOIN models m ON m.model_id = am.model_id
             LEFT JOIN LATERAL (
-                SELECT time, status, fairness, stability, security, privacy, transparency
+                SELECT time, status, fairness, stability, security, privacy, transparency, metrics
                 FROM model_vitals
                 WHERE model_id = am.model_id
                 ORDER BY time DESC
@@ -230,10 +291,10 @@ def list_models():
         cursor.close()
         conn.close()
         
-        return [dict(row) for row in results]
+        return [_parse_vitals_record(row) for row in results]
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 
 @app.get("/api/shap/history")
@@ -276,7 +337,7 @@ def get_shap_history(
         conn.close()
         return [dict(r) for r in rows]
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 
 @app.get("/api/nodes/history")
@@ -315,7 +376,7 @@ def get_node_status_history(
         conn.close()
         return [dict(r) for r in rows]
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 
 @app.get("/api/heartbeat/latest")
@@ -352,7 +413,7 @@ def get_latest_heartbeat(model_id: Optional[str] = Query(None), limit: int = Que
         conn.close()
         return [dict(r) for r in rows]
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 @app.get("/api/stats")
 def get_statistics(model_id: Optional[str] = Query(None), hours: int = Query(24)):
@@ -370,6 +431,8 @@ def get_statistics(model_id: Optional[str] = Query(None), hours: int = Query(24)
                 SELECT 
                     model_id,
                     COUNT(*) as total_records,
+                    COUNT(fairness) as fairness_measurements,
+                    COUNT(privacy) as privacy_measurements,
                     AVG(fairness) as avg_fairness,
                     AVG(stability) as avg_stability,
                     AVG(security) as avg_security,
@@ -387,6 +450,8 @@ def get_statistics(model_id: Optional[str] = Query(None), hours: int = Query(24)
             query = """
                 SELECT 
                     COUNT(*) as total_records,
+                    COUNT(fairness) as fairness_measurements,
+                    COUNT(privacy) as privacy_measurements,
                     AVG(fairness) as avg_fairness,
                     AVG(stability) as avg_stability,
                     AVG(security) as avg_security,
@@ -407,7 +472,7 @@ def get_statistics(model_id: Optional[str] = Query(None), hours: int = Query(24)
         return dict(result) if result else {}
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 def _parse_governance_jsonb(record: dict) -> dict:
     """Parse JSONB columns that psycopg may return as strings."""
@@ -467,7 +532,7 @@ def get_latest_governance(model_id: Optional[str] = Query(None)):
         return record
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 @app.get("/api/governance/history")
 def get_governance_history(
@@ -518,7 +583,7 @@ def get_governance_history(
         return [_parse_governance_jsonb(dict(row)) for row in results]
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 @app.get("/api/governance/report/latest")
 def get_latest_governance_report(model_id: Optional[str] = Query(None)):
@@ -569,7 +634,7 @@ def get_latest_governance_report(model_id: Optional[str] = Query(None)):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 # ===========================================================================
 # POST /api/models/register
@@ -586,7 +651,7 @@ def _parse_json_field(raw: str, field_name: str) -> Any:
     except (json.JSONDecodeError, TypeError) as exc:
         raise HTTPException(
             status_code=422,
-            detail=f"{field_name} must be valid JSON. Parse error: {exc}",
+            detail=f"{field_name} must be valid JSON.",
         )
 
 
@@ -601,18 +666,45 @@ def _require_json_list(raw: str, field_name: str) -> list:
     return parsed
 
 
-def _cleanup_artifacts(paths: list[str]) -> None:
-    """Best-effort cleanup of saved artifact files on registration failure."""
-    for p in paths:
-        if p and os.path.isfile(p):
-            try:
-                os.remove(p)
-                logger.info("[CLEANUP] Removed artifact: %s", p)
-            except OSError as e:
-                logger.warning("[CLEANUP] Could not remove %s: %s", p, e)
+def validate_registration_readiness(df, baseline, metadata):
+    """Exercise existing inference/SHAP/engine paths; optional vitals may be N/A."""
+    Validator.validate_shap_metadata(metadata)
+    engine = VitalsEngine(baseline, metadata)
+    required = ('gini', 'psi', 'linf', 'ood_score', 'shap_importance')
+    for name in required:
+        entry = baseline['baseline_summary'][name]
+        if entry.get('status') == 'unavailable' or not all(
+                isinstance(entry.get(k), (int, float)) and np.isfinite(entry[k]) for k in ('mean', 'std')):
+            raise ValueError('Required baseline evidence unavailable')
+    if baseline['baseline_summary']['shap_importance'].get('semantics') != SHAPExplainability.SEMANTICS:
+        raise ValueError('Incompatible SHAP baseline semantics')
+    for name in metadata['numerical_features']:
+        reference = np.asarray(baseline['distributions']['numerical'][name], dtype=float)
+        if reference.size == 0 or not np.isfinite(reference).all():
+            raise ValueError('Numerical reference evidence unavailable')
+    representative = df.head(100)
+    cache = {}
+    bundle = _get_model_bundle('registration-readiness', metadata, metadata['feature_columns'], bundle_cache=cache)
+    if not any(callable(getattr(bundle['model'], method, None)) for method in ('predict', 'predict_proba', 'decision_function')):
+        raise ValueError('Unsupported prediction interface')
+    if bundle['preprocessor'] is None and hasattr(bundle['model'], 'feature_names_in_'):
+        if list(bundle['model'].feature_names_in_) != metadata['feature_columns']:
+            raise ValueError('Model feature order differs from configured feature_columns')
+    prediction = np.asarray(bundle['predict_fn'](representative[metadata['feature_columns']].values), dtype=float)
+    if prediction.shape != (len(representative),) or not np.isfinite(prediction).all():
+        raise ValueError('Representative inference must produce one finite prediction per row')
+    if metadata['prediction_type'] in {'binary', 'probability'} and ((prediction < 0) | (prediction > 1)).any():
+        raise ValueError('Bounded favourable outcomes required for binary/probability models')
+    shap = compute_shap_for_batch(representative, metadata, 'registration-readiness', bundle_cache=cache)
+    if not shap['available']:
+        raise ValueError('Representative SHAP failed')
+    engine.metadata = dict(metadata, shap_values=shap['shap_values'])
+    evaluated = engine.compute_batch(representative)['metrics']
+    if any(evaluated[name].get('availability') != 'AVAILABLE' for name in required):
+        raise ValueError('Representative required metrics unavailable')
 
 
-@app.post("/api/models/register", status_code=201)
+@app.post("/api/models/register", status_code=201, dependencies=[Depends(authorize_registration)])
 async def register_model(
     # ---- required identity / config fields ----
     model_id: str = Form(...),
@@ -648,7 +740,7 @@ async def register_model(
           |
           +--> artifact_storage.save_model_artifact()         (Task 1)
           +--> artifact_storage.save_preprocessor_artifact()  (Task 1, optional)
-          +--> artifact_storage.save_background_artifact()    (Task 1, optional)
+          +--> artifact_storage.save_background_artifact()    (required SHAP)
           |
           +--> baseline_initializer.build_metadata()
           +--> baseline_initializer.compute_baseline()
@@ -661,7 +753,7 @@ async def register_model(
                   existing worker pipeline (unchanged)
 
     Returns HTTP 201 on success, 409 on duplicate model_id, 422 on
-    validation errors, 500 on unexpected server errors.
+    validation errors, 401 on unauthorized requests, and 503 when unavailable.
     """
 
     # -----------------------------------------------------------------------
@@ -707,12 +799,7 @@ async def register_model(
     if not feature_cols:
         raise HTTPException(status_code=422, detail="feature_columns must not be empty.")
 
-    # Hard requirement: quasi_identifier_columns must be non-empty
-    if not quasi_ids:
-        raise HTTPException(
-            status_code=422,
-            detail="quasi_identifier_columns must contain at least one column.",
-        )
+    # An explicit empty list disables the optional privacy proxy; no synthetic IDs.
 
     # -----------------------------------------------------------------------
     # 4. Parse optional protected_attributes
@@ -741,281 +828,101 @@ async def register_model(
                 detail="protected_attributes.columns must be a list.",
             )
 
-    # -----------------------------------------------------------------------
-    # 5. Duplicate model_id check (transactional — prevents race conditions)
-    #    Done before any expensive operations (artifact storage, baseline).
-    # -----------------------------------------------------------------------
+    # Validate required configuration before touching artifacts or the database.
+    for name, columns in [('feature_columns', feature_cols), ('numerical_features', num_features),
+                          ('categorical_features', cat_features), ('quasi_identifier_columns', quasi_ids)]:
+        if any(not isinstance(c, str) or not c.strip() for c in columns) or len(set(columns)) != len(columns):
+            raise HTTPException(422, f'{name} must contain unique nonempty column names.')
+    if not num_features or not set(num_features + cat_features).issubset(feature_cols):
+        raise HTTPException(422, 'numerical_features must be nonempty; numerical/categorical features must belong to feature_columns.')
+    if shap_background_file is None:
+        raise HTTPException(422, 'shap_background_file is required for monitoring readiness.')
     try:
-        with psycopg.connect(
-            user="postgres", password="password",
-            host="127.0.0.1", port="5432", dbname="postgres",
-        ) as _check_conn:
-            with _check_conn.cursor() as _cur:
-                # Lock the row (if it exists) to guard against simultaneous
-                # requests for the same model_id.
-                _cur.execute(
-                    "SELECT model_id FROM models WHERE model_id = %s FOR UPDATE;",
-                    (model_id,),
-                )
-                if _cur.fetchone() is not None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Model {model_id!r} is already registered.",
-                    )
+        model_id = _sanitize_component(model_id, 'model_id')
+        model_version = _sanitize_component(model_version, 'model_version')
+    except ArtifactPathError:
+        raise HTTPException(422, 'model_id/model_version must contain only letters, numbers, underscores or hyphens.') from None
+
+    uploads = {}
+    for field, upload in [('model_file', model_file), ('historical_data_file', historical_data_file),
+                          ('preprocessor_file', preprocessor_file), ('shap_background_file', shap_background_file)]:
+        if upload is None:
+            continue
+        content = await upload.read(MAX_ARTIFACT_SIZE_MB * 1024 * 1024 + 1)
+        if not content or len(content) > MAX_ARTIFACT_SIZE_MB * 1024 * 1024:
+            raise HTTPException(422, f'{field} must be nonempty and within MAX_ARTIFACT_SIZE_MB.')
+        uploads[field] = content
+    try:
+        df = pd.read_csv(io.BytesIO(uploads['historical_data_file']))
+    except Exception:
+        raise HTTPException(422, 'historical_data_file must be a valid CSV.') from None
+    if len(df) < 10:
+        raise HTTPException(422, 'historical_data_file requires at least 10 representative rows.')
+    metadata = build_metadata(df, feature_cols, prediction_column, domain, prediction_type,
+                              num_features, cat_features, parsed_protected, quasi_ids)
+    metadata.update(model_version=model_version, model_name=model_name, shap_explainer_type='auto')
+    try:
+        Validator.validate_batch(df, feature_cols, prediction_column,
+            parsed_protected if prediction_type in {'binary', 'probability'} else None,
+            quasi_ids, num_features, cat_features, domain, allow_insufficient_optional_evidence=True)
+    except Exception:
+        raise HTTPException(422, 'Historical schema/data is incompatible; verify configured columns, finite numerical values and predictions.') from None
+
+    owned_directory = None
+    prepared = False
+    try:
+        with registration_transaction(model_id) as connection:
+            # Exclusive directory ownership also protects pre-existing orphan files.
+            os.makedirs(ARTIFACT_STORAGE_ROOT, exist_ok=True)
+            candidate = os.path.join(ARTIFACT_STORAGE_ROOT, model_id)
+            try:
+                os.mkdir(candidate)
+            except FileExistsError:
+                raise DuplicateRegistrationError('Model artifacts already exist; operator review required.') from None
+            owned_directory = candidate
+            metadata['model_artifact_path'] = save_model_artifact(
+                model_id, model_version, uploads['model_file'], model_file.filename or 'model.joblib')
+            if preprocessor_file is not None:
+                metadata['preprocessor_artifact_path'] = save_preprocessor_artifact(
+                    model_id, model_version, uploads['preprocessor_file'], preprocessor_file.filename or 'preprocessor.joblib')
+            metadata['shap_background_path'] = save_background_artifact(
+                model_id, model_version, uploads['shap_background_file'], shap_background_file.filename or 'background.csv')
+            try:
+                baseline = compute_baseline(df, metadata)
+                validate_registration_readiness(df, baseline, metadata)
+            except Exception:
+                raise HTTPException(422, 'Model is not monitoring-ready: verify fitted prediction interface, feature/preprocessor compatibility, SHAP background and genuine current baseline evidence.') from None
+            # Issuance happens only after readiness succeeds. Never persist the raw key.
+            raw_api_key = generate_api_key()
+            save_baseline_to_db(model_id, model_name, domain, model_version, baseline, metadata,
+                                hash_api_key(raw_api_key), connection=connection)
+            prepared = True
+        return {
+            'model_id': model_id, 'api_key': raw_api_key, 'status': 'registered',
+            'baseline_computed': True, 'baseline_metrics': list(baseline['baseline_summary']),
+            'numerical_distributions_populated': True, 'model_version': model_version,
+            'artifact_paths': {'model': metadata['model_artifact_path'],
+                'preprocessor': metadata.get('preprocessor_artifact_path'),
+                'shap_background': metadata['shap_background_path']},
+        }
+    except (DuplicateRegistrationError, psycopg.errors.UniqueViolation):
+        raise HTTPException(409, 'Model ID or artifacts already exist, or registration is in progress.') from None
+    except ArtifactStorageError:
+        raise HTTPException(422, 'Artifact rejected: verify file name, supported extension, size and trusted valid contents.') from None
     except HTTPException:
         raise
-    except Exception as db_err:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Database connectivity error during duplicate check: {db_err}",
-        )
+    except Exception:
+        raise HTTPException(503, 'Registration could not be completed; check server configuration and model status before retrying.') from None
+    finally:
+        if owned_directory and not prepared:
+            # Only this attempt can own this newly created directory.
+            try:
+                shutil.rmtree(owned_directory)
+            except OSError:
+                logger.error('Registration artifact cleanup failed; operator reconciliation required.')
+        # A commit acknowledgement failure after preparation is ambiguous. Retain
+        # owned artifacts for operator reconciliation rather than break a commit.
 
-    # -----------------------------------------------------------------------
-    # 6. Read uploaded file bytes (done once each before validation)
-    # -----------------------------------------------------------------------
-    model_bytes = await model_file.read()
-    if not model_bytes:
-        raise HTTPException(status_code=422, detail="model_file is empty.")
-
-    hist_bytes = await historical_data_file.read()
-    if not hist_bytes:
-        raise HTTPException(status_code=422, detail="historical_data_file is empty.")
-
-    preprocessor_bytes: Optional[bytes] = None
-    if preprocessor_file is not None:
-        preprocessor_bytes = await preprocessor_file.read()
-        if not preprocessor_bytes:
-            preprocessor_bytes = None  # treat empty upload as not supplied
-
-    background_bytes: Optional[bytes] = None
-    if shap_background_file is not None:
-        background_bytes = await shap_background_file.read()
-        if not background_bytes:
-            background_bytes = None
-
-    # -----------------------------------------------------------------------
-    # 7. Load and validate historical CSV before touching permanent storage
-    # -----------------------------------------------------------------------
-    try:
-        df = pd.read_csv(io.BytesIO(hist_bytes))
-    except Exception as csv_err:
-        raise HTTPException(
-            status_code=422,
-            detail=f"historical_data_file could not be parsed as CSV: {csv_err}",
-        )
-
-    if df.empty:
-        raise HTTPException(
-            status_code=422,
-            detail="historical_data_file is empty (zero rows after parsing).",
-        )
-
-    # Validate prediction column exists
-    if prediction_column not in df.columns:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"historical_data_file is missing the required prediction column "
-                f"{prediction_column!r}. Columns present: {list(df.columns)}."
-            ),
-        )
-
-    # Validate required feature columns exist
-    missing_feature_cols = [c for c in feature_cols if c not in df.columns]
-    if missing_feature_cols:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"historical_data_file is missing required feature columns: "
-                f"{missing_feature_cols}."
-            ),
-        )
-
-    # Validate quasi_identifier columns exist in df
-    missing_quasi = [c for c in quasi_ids if c not in df.columns]
-    if missing_quasi:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"historical_data_file is missing quasi_identifier columns: "
-                f"{missing_quasi}."
-            ),
-        )
-
-    # If protected_attributes provided, validate those columns exist and
-    # filter out any that are not present in this dataset (mirrors CLI behavior)
-    if parsed_protected:
-        pa_columns = parsed_protected.get("columns", [])
-        present_pa = [c for c in pa_columns if c in df.columns]
-        if not present_pa:
-            # No protected columns found in df — drop protected_attributes
-            logger.warning(
-                "[REGISTER] protected_attributes columns %s not found in historical CSV; "
-                "disabling fairness tracking.",
-                pa_columns,
-            )
-            parsed_protected = None
-        else:
-            parsed_protected = dict(parsed_protected)
-            parsed_protected["columns"] = present_pa
-
-    # -----------------------------------------------------------------------
-    # 8. Save artifacts via Task-1 module (validation + atomic write)
-    #    Collect saved paths for cleanup on later failure.
-    # -----------------------------------------------------------------------
-    saved_paths: list[str] = []
-    model_artifact_path: Optional[str] = None
-    preprocessor_artifact_path: Optional[str] = None
-    shap_background_path: Optional[str] = None
-
-    try:
-        model_artifact_path = save_model_artifact(
-            model_id=model_id,
-            version=model_version,
-            file_bytes=model_bytes,
-            filename=model_file.filename or "model.joblib",
-        )
-        saved_paths.append(model_artifact_path)
-
-    except ArtifactPathError as e:
-        raise HTTPException(status_code=422, detail=f"model_id/version path error: {e}")
-    except ArtifactSizeError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except ArtifactValidationError as e:
-        raise HTTPException(
-            status_code=422,
-            detail=f"model_file is not a valid joblib/pickle file: {e}",
-        )
-    except ArtifactStorageError as e:
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unexpected error saving model artifact: {e}",
-        )
-
-    try:
-        if preprocessor_bytes is not None:
-            preprocessor_artifact_path = save_preprocessor_artifact(
-                model_id=model_id,
-                version=model_version,
-                file_bytes=preprocessor_bytes,
-                filename=preprocessor_file.filename or "preprocessor.joblib",
-            )
-            saved_paths.append(preprocessor_artifact_path)
-
-        if background_bytes is not None:
-            shap_background_path = save_background_artifact(
-                model_id=model_id,
-                version=model_version,
-                file_bytes=background_bytes,
-                filename=shap_background_file.filename or "background.csv",
-            )
-            saved_paths.append(shap_background_path)
-
-    except (ArtifactPathError, ArtifactSizeError, ArtifactValidationError, ArtifactStorageError) as e:
-        _cleanup_artifacts(saved_paths)
-        raise HTTPException(status_code=422, detail=str(e))
-    except Exception as e:
-        _cleanup_artifacts(saved_paths)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Unexpected error saving optional artifact: {e}",
-        )
-
-    # -----------------------------------------------------------------------
-    # 9. Build metadata using the production baseline_initializer function
-    # -----------------------------------------------------------------------
-    try:
-        metadata = build_metadata(
-            df=df,
-            feature_columns=feature_cols,
-            prediction_column=prediction_column,
-            domain=domain,
-            prediction_type=prediction_type,
-            numerical_features=num_features,
-            categorical_features=cat_features,
-            protected_attributes=parsed_protected,
-            quasi_identifier_columns=quasi_ids,
-        )
-    except Exception as e:
-        _cleanup_artifacts(saved_paths)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to build model metadata: {e}",
-        )
-
-    # Augment metadata with artifact paths and version
-    # (mirrors what baseline_initializer.py CLI does after build_metadata())
-    metadata["model_version"] = model_version
-    metadata["model_name"] = model_name
-    if model_artifact_path:
-        metadata["model_artifact_path"] = model_artifact_path
-    if preprocessor_artifact_path:
-        metadata["preprocessor_artifact_path"] = preprocessor_artifact_path
-    if shap_background_path:
-        metadata["shap_background_path"] = shap_background_path
-    metadata.setdefault("shap_explainer_type", "auto")
-
-    # -----------------------------------------------------------------------
-    # 10. Compute real baseline using the production function
-    # -----------------------------------------------------------------------
-    try:
-        baseline = compute_baseline(df, metadata)
-    except Exception as e:
-        _cleanup_artifacts(saved_paths)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Baseline computation failed: {e}",
-        )
-
-    # -----------------------------------------------------------------------
-    # 11. Generate an API key and persist only its hash. The registry row,
-    #     baseline, and API-key hash are committed in one database transaction.
-    # -----------------------------------------------------------------------
-    raw_api_key: Optional[str] = None
-    try:
-        raw_api_key = generate_api_key()
-        api_key_hash = hash_api_key(raw_api_key)
-        save_baseline_to_db(
-            model_id=model_id,
-            model_name=model_name,
-            domain=domain,
-            version=model_version,
-            baseline=baseline,
-            metadata=metadata,
-            api_key_hash=api_key_hash,
-        )
-    except Exception as e:
-        _cleanup_artifacts(saved_paths)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to persist baseline to database: {e}",
-        )
-
-    # -----------------------------------------------------------------------
-    # 12. Build success response
-    # -----------------------------------------------------------------------
-    baseline_summary = baseline.get("baseline_summary", {})
-    numerical_dist = baseline.get("distributions", {}).get("numerical", {})
-
-    return {
-        "model_id": model_id,
-        "api_key": raw_api_key,
-        "status": "registered",
-        "baseline_computed": True,
-        "baseline_metrics": list(baseline_summary.keys()),
-        "numerical_distributions_populated": bool(
-            numerical_dist
-            and any(len(v) > 0 for v in numerical_dist.values())
-        ),
-        "artifact_paths": {
-            "model": model_artifact_path,
-            "preprocessor": preprocessor_artifact_path,
-            "shap_background": shap_background_path,
-        },
-        "model_version": model_version,
-    }
 
 
 # ===========================================================================
@@ -1137,7 +1044,7 @@ def get_model_status(model_id: str):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Backend operation failed; check server configuration.")
 
 
 if __name__ == "__main__":

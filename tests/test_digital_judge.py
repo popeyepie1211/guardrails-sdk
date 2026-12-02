@@ -126,6 +126,10 @@ def test_normal_case_recommends_no_action():
             "psi": {"value": 0.01, "status": "normal"},
             "ood_score": {"value": 0.01, "status": "normal"},
             "gini": {"value": 0.22, "status": "normal"},
+            "linf": {"value": 0.2, "status": "normal"},
+            "shap_importance": {"value": 0.8, "status": "normal"},
+            "statistical_parity": {"value": 0.02, "status": "normal"},
+            "privacy_score": {"value": 0.9, "status": "normal"},
         },
         "wdag_status": {
             "nodes": {

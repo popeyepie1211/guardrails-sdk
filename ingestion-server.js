@@ -31,12 +31,21 @@ if (!API_KEY_PEPPER) {
 }
 
 const { Pool } = pg;
+for (const name of ['DB_USER', 'DB_PASSWORD', 'DB_HOST', 'DB_PORT', 'DB_NAME']) {
+    if (process.env[name] == null || (name !== 'DB_PASSWORD' && !process.env[name].trim())) {
+        throw new Error(`Explicit database configuration required: ${name}`);
+    }
+}
+if (!/^\d+$/.test(process.env.DB_PORT) || Number(process.env.DB_PORT) < 1 || Number(process.env.DB_PORT) > 65535) {
+    throw new Error('DB_PORT must be an integer between 1 and 65535.');
+}
 const postgresPool = new Pool({
-    user: process.env.DB_USER || 'postgres',
-    password: process.env.DB_PASSWORD || 'password',
-    host: process.env.DB_HOST || '127.0.0.1',
-    port: Number(process.env.DB_PORT || 5432),
-    database: process.env.DB_NAME || 'postgres'
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    host: process.env.DB_HOST,
+    port: Number(process.env.DB_PORT),
+    database: process.env.DB_NAME,
+    connectionTimeoutMillis: 10000
 });
 
 function hashApiKey(apiKey) {
@@ -185,14 +194,7 @@ app.post('/v1/ingest', async (req, res) => {
         // Never propagate credentials beyond the authentication boundary.
         const { apiKey: _discardedApiKey, ...authenticatedBatch } = batch;
 
-        // Push to Redis queue only after authentication succeeds.
-        const queueKey = `${VITALS_QUEUE}:${batch.modelId}`;
-        await redisClient.lPush(queueKey, JSON.stringify({
-            ...authenticatedBatch,
-            metadata: normalizedMetadata
-        }));
-
-        // Also push to unified queue for multi-model workers
+        // One authoritative pending queue; authenticate before acceptance.
         await redisClient.lPush(VITALS_QUEUE, JSON.stringify({
             ...authenticatedBatch,
             metadata: normalizedMetadata,
@@ -210,11 +212,10 @@ app.post('/v1/ingest', async (req, res) => {
         });
 
     } catch (error) {
-        console.error('❌ [Ingest] Error:', error.message);
+        console.error('❌ [Ingest] Backend operation failed; check service configuration.');
         res.status(500).json({
             status: 'error',
-            message: 'Internal server error',
-            error: process.env.NODE_ENV === 'development' ? error.message : undefined
+            message: 'Internal server error'
         });
     }
 });

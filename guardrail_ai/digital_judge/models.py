@@ -1,10 +1,11 @@
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 class Diagnosis(str, Enum):
     NORMAL = "NORMAL"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
     SYSTEMIC_DATA_DRIFT = "SYSTEMIC_DATA_DRIFT"
     ADVERSARIAL_PROBE = "ADVERSARIAL_PROBE"
     MODEL_BIAS = "MODEL_BIAS"
@@ -12,6 +13,7 @@ class Diagnosis(str, Enum):
     SECURITY_RISK = "SECURITY_RISK"
     TRANSPARENCY_DEGRADATION = "TRANSPARENCY_DEGRADATION"
     SDK_FAILURE = "SDK_FAILURE"
+    TELEMETRY_TIMEOUT = "TELEMETRY_TIMEOUT"
     SYSTEM_INSTABILITY = "SYSTEM_INSTABILITY"
     MODEL_PERFORMANCE_ANOMALY = "MODEL_PERFORMANCE_ANOMALY"
 
@@ -73,7 +75,7 @@ class EvidenceItem:
 @dataclass(frozen=True)
 class DiagnosisResult:
     diagnosis: Diagnosis
-    confidence: float
+    confidence: Optional[float]
     evidence: List[EvidenceItem] = field(default_factory=list)
 
 
@@ -101,7 +103,7 @@ class Recommendation:
 class JudgeDecision:
     diagnosis: Diagnosis
     severity: Severity
-    confidence: float
+    confidence: Optional[float]
     reason: List[str]
     evidence: List[EvidenceItem]
     recommended_action: GovernanceAction
@@ -113,7 +115,8 @@ class JudgeDecision:
         return {
             "diagnosis": self.diagnosis.value,
             "severity": self.severity.value,
-            "confidence": round(float(self.confidence), 3),
+            "confidence": round(float(self.confidence), 3) if self.confidence is not None else None,
+            "confidence_semantics": "rule_derived_support_not_calibrated_probability",
             "reason": self.reason,
             "evidence": [item.to_dict() for item in self.evidence],
             "recommended_action": self.recommended_action.value,

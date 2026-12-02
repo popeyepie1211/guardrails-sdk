@@ -45,4 +45,4 @@ class MetricComputationError(GuardrailException):
     Raised when a metric computation fails due to
     numerical instability or invalid input.
     """
-    pass
+    availability = "ERROR"

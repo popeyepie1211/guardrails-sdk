@@ -8,6 +8,7 @@ Ensures baseline structure and incoming batch data integrity.
 
 from typing import Dict, List, Optional, Any
 import pandas as pd
+import math
 
 from guardrail_ai.core.exceptions import (
     BaselineValidationError,
@@ -27,6 +28,7 @@ class Validator:
     def validate_baseline(
         baseline: Dict,
         fairness_enabled: bool,
+        allow_optional_metric_baselines: bool = False,
     ) -> None:
         """
         Validate baseline_summary structure.
@@ -58,6 +60,12 @@ class Validator:
         if fairness_enabled:
             required_metrics.append("statistical_parity")
 
+        if allow_optional_metric_baselines:
+            # Validate any supplied optional summaries, but let the engine mark
+            # absent optional reference evidence explicitly instead of failing.
+            required_metrics = [name for name in required_metrics if name not in {"privacy_score", "statistical_parity"}]
+            required_metrics += [name for name in ("privacy_score", "statistical_parity") if name in summary]
+
         for metric in required_metrics:
             if metric not in summary:
                 raise BaselineValidationError(
@@ -79,6 +87,10 @@ class Validator:
             mean = metric_data["mean"]
             std = metric_data["std"]
 
+            # Preserve the summary shape without manufacturing a numeric baseline.
+            if metric_data.get("status") == "unavailable" and mean is None and std is None:
+                continue
+
             if not isinstance(mean, (int, float)):
                 raise BaselineValidationError(
                     f"Mean for '{metric}' must be numeric."
@@ -93,6 +105,8 @@ class Validator:
                 raise BaselineValidationError(
                     f"Std for '{metric}' cannot be negative."
                 )
+            if not math.isfinite(mean) or not math.isfinite(std):
+                raise BaselineValidationError(f"Baseline for '{metric}' must be finite.")
     
     @staticmethod
     def validate_batch(
@@ -104,6 +118,7 @@ class Validator:
     numerical_features: List[str],
     categorical_features: List[str],
     domain: str,
+    allow_insufficient_optional_evidence: bool = False,
     ) -> None:
     
 
@@ -177,7 +192,7 @@ class Validator:
                 f"Quasi identifier column '{col}' missing in data."
             )
 
-            if df[col].isnull().all():
+            if df[col].isnull().all() and not allow_insufficient_optional_evidence:
                raise InputValidationError(
                 f"Quasi identifier column '{col}' contains only null values."
             )
@@ -204,7 +219,9 @@ class Validator:
     # Null checks
     # -----------------------------
         for col in required_columns:
-            if df[col].isnull().all():
+            if df[col].isnull().all() and (
+                not allow_insufficient_optional_evidence or col in feature_columns or col == prediction_column
+            ):
                raise InputValidationError(
                 f"Column '{col}' contains only null values."
             )
@@ -248,7 +265,7 @@ class Validator:
                 for col in columns:
                     unique_values = df[col].dropna().unique()
 
-                    if len(unique_values) < 2:
+                    if len(unique_values) < 2 and not allow_insufficient_optional_evidence:
                        raise InputValidationError(
                         f"Protected attribute '{col}' must contain at least two groups."
                     )

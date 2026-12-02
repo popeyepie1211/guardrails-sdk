@@ -1,4 +1,5 @@
 import pandas as pd
+from typing import Optional
 
 
 class PrivacyScore:
@@ -7,7 +8,7 @@ class PrivacyScore:
     """
 
     @staticmethod
-    def compute(df: pd.DataFrame, quasi_columns: list) -> float:
+    def compute(df: pd.DataFrame, quasi_columns: list) -> Optional[float]:
         """
         Computes privacy score.
 
@@ -21,8 +22,10 @@ class PrivacyScore:
             float
         """
 
-        if df.empty:
-            return 0.0
+        if not quasi_columns or any(col not in df.columns for col in quasi_columns):
+            raise ValueError("Privacy requires existing quasi-identifier columns")
+        if len(df) < 2 or df[quasi_columns].isnull().any().any():
+            return None
 
         grouped = df.groupby(quasi_columns).size()
 

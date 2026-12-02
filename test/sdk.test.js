@@ -120,7 +120,7 @@ test('transport: 422 validation failure makes one attempt and reports response b
 });
 
 test('transport: exhausted network retries make four attempts with 1s, 2s, 4s backoff', async t => {
-  const { url } = await endpoint(t, () => ({ status: 503, body: { message: 'unavailable' } }));
+  const { url, requests } = await endpoint(t, () => ({ status: 503, body: { message: 'unavailable' } }));
   const failures = [];
   const times = [];
   const transport = new Transport({ apiKey: 'key', modelId: 'model-a', endpoint: url,
@@ -131,6 +131,43 @@ test('transport: exhausted network retries make four attempts with 1s, 2s, 4s ba
   const delays = times.slice(1).map((time, i) => Math.round(time - times[i]));
   assert.ok(delays[0] >= 950 && delays[1] >= 1950 && delays[2] >= 3950, `observed delays: ${delays}`);
   assert.deepEqual(failures.map(f => f.type), ['network']);
+  assert.equal(new Set(requests.map(r => r.body.batchId)).size, 1);
+  assert.ok(requests.every(r => JSON.stringify(r.body) === JSON.stringify(requests[0].body)));
+});
+
+test('distinct logical batches keep distinct IDs even in one millisecond', async () => {
+  const transport = new Transport({ apiKey: 'fixture', modelId: 'model-a' });
+  const envelopes = [];
+  transport.api.post = async (_, body) => { envelopes.push(body); return { status: 201 }; };
+  const originalNow = Date.now;
+  Date.now = () => 42;
+  try {
+    await Promise.all([transport.sendBatch([{}]), transport.sendBatch([{}])]);
+  } finally {
+    Date.now = originalNow;
+  }
+  assert.notEqual(envelopes[0].batchId, envelopes[1].batchId);
+  assert.equal(typeof envelopes[0].batchId, 'string');
+});
+
+test('original singleton and multiple named instances keep separate model delivery', async t => {
+  const { url, requests } = await endpoint(t, () => ({ status: 201, body: {} }));
+  const clients = [guardrail, new Guardrail(), new Guardrail()];
+  try {
+    for (const [index, sdk] of clients.entries()) {
+      sdk.init({ apiKey: `fixture-${index}`, modelId: `model-${index}`, endpoint: url });
+      assert.equal(await sdk.wrap({ predict: async () => index }).predict({ x: index }), index);
+    }
+    assert.deepEqual(await Promise.all(clients.map(sdk => sdk.flush())), [true, true, true]);
+    assert.deepEqual(requests.map(r => r.body.modelId).sort(), ['model-0', 'model-1', 'model-2']);
+    for (const request of requests) {
+      const index = Number(request.body.modelId.slice(-1));
+      assert.equal(request.headers['x-api-key'], `fixture-${index}`);
+      assert.equal(request.body.payload[0].prediction.value, index);
+    }
+  } finally {
+    await Promise.all(clients.map(sdk => sdk.shutdown()));
+  }
 });
 
 test('Guardrail wrap preserves results, model errors, and event schema', async () => {

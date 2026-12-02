@@ -8,15 +8,17 @@ Usage:
     python setup_database.py
 
 Environment Variables:
-    DB_USER: PostgreSQL user (default: postgres)
+    DB_USER: PostgreSQL user (required)
     DB_PASSWORD: PostgreSQL password
-    DB_HOST: PostgreSQL host (default: 127.0.0.1)
-    DB_PORT: PostgreSQL port (default: 5432)
-    DB_NAME: PostgreSQL database (default: postgres)
+    DB_HOST: PostgreSQL host (required)
+    DB_PORT: PostgreSQL port (required)
+    DB_NAME: PostgreSQL database (required)
 """
 
 import os
 import sys
+from pathlib import Path
+from guardrail_ai.core.database import connect_database
 import psycopg
 import logging
 
@@ -24,25 +26,20 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 # Configuration
-DB_USER = os.getenv('DB_USER', 'postgres')
-DB_PASSWORD = os.getenv('DB_PASSWORD', 'password')
-DB_HOST = os.getenv('DB_HOST', '127.0.0.1')
-DB_PORT = os.getenv('DB_PORT', '5432')
-DB_NAME = os.getenv('DB_NAME', 'postgres')
+DB_USER = os.getenv('DB_USER')
+DB_PASSWORD = os.getenv('DB_PASSWORD')
+DB_HOST = os.getenv('DB_HOST')
+DB_PORT = os.getenv('DB_PORT')
+DB_NAME = os.getenv('DB_NAME')
 
 def setup_database():
     """Create tables in PostgreSQL/TimescaleDB."""
     
-    logger.info(f"🚀 Connecting to {DB_HOST}:{DB_PORT}/{DB_NAME}...")
+    logger.info("Connecting to the configured PostgreSQL database...")
     
     try:
-        conn = psycopg.connect(
-            user=DB_USER,
-            password=DB_PASSWORD,
-            host=DB_HOST,
-            port=DB_PORT,
-            dbname=DB_NAME
-        )
+        conn = connect_database(dict(DB_USER=DB_USER, DB_PASSWORD=DB_PASSWORD, DB_HOST=DB_HOST,
+                                    DB_PORT=DB_PORT, DB_NAME=DB_NAME))
         conn.autocommit = True
         cursor = conn.cursor()
         
@@ -57,10 +54,10 @@ def setup_database():
             CREATE TABLE IF NOT EXISTS model_vitals (
                 time TIMESTAMPTZ NOT NULL,
                 model_id TEXT NOT NULL,
-                fairness DOUBLE PRECISION NOT NULL,
+                fairness DOUBLE PRECISION,
                 stability DOUBLE PRECISION NOT NULL,
                 security DOUBLE PRECISION NOT NULL,
-                privacy DOUBLE PRECISION NOT NULL,
+                privacy DOUBLE PRECISION,
                 transparency DOUBLE PRECISION NOT NULL,
                 status TEXT NOT NULL CHECK (status IN ('normal','warning','critical')),
                 wdag_trace JSONB NOT NULL,
@@ -237,6 +234,9 @@ def setup_database():
         """)
         logger.info("✅ governance_decisions table created")
 
+        # Shared idempotent DDL; never create competing ledger definitions.
+        cursor.execute((Path(__file__).parent / 'migrations' / '002_batch_processing.sql').read_text(encoding='utf-8'))
+
         # Retention policies
         logger.info("🧹 Applying retention policies...")
         cursor.execute("""
@@ -274,8 +274,8 @@ def setup_database():
         
         return True
         
-    except psycopg.Error as e:
-        logger.error(f"❌ Setup failed: {e}")
+    except (psycopg.Error, RuntimeError):
+        logger.error("Database setup failed; check configuration and availability.")
         return False
     finally:
         try:

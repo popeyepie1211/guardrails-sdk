@@ -11,6 +11,7 @@ import 'reactflow/dist/style.css';
 import AnimatedWaveCard from './AnimatedWaveCard';
 import CyberBackground from './CyberBackground';
 import PurpleFeatureCard from './PurpleFeatureCard';
+import { formatVitalPercentage } from './vitalDisplay';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || '';
 
@@ -121,6 +122,7 @@ export default function ExecutiveDashboard({ modelId }) {
   };
 
   useEffect(() => {
+    setMetrics(null);
     const fetchDashboardData = async () => {
       try {
         const response = await fetch(`${API_BASE_URL}/api/vitals/latest?model_id=${encodeURIComponent(modelId)}`);
@@ -133,11 +135,11 @@ export default function ExecutiveDashboard({ modelId }) {
         // Formulate main metrics
         const formattedMetrics = {
           ...data,
-          fairness: (data.fairness * 100).toFixed(1),
-          stability: (data.stability * 100).toFixed(1),
-          security: (data.security * 100).toFixed(1),
-          privacy: (data.privacy * 100).toFixed(1),
-          transparency: (data.transparency * 100).toFixed(1),
+          fairness: formatVitalPercentage(data.fairness),
+          stability: formatVitalPercentage(data.stability),
+          security: formatVitalPercentage(data.security),
+          privacy: formatVitalPercentage(data.privacy),
+          transparency: formatVitalPercentage(data.transparency),
           latency: 410,
           shap: buildShapBars(data),
           shapStatus: data?.metrics?.shap_status || { available: false, reason: 'missing_metrics' }
@@ -204,7 +206,10 @@ export default function ExecutiveDashboard({ modelId }) {
         // Rolling history for Line Chart
         setHistory(prev => {
            const timeLabel = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-           const currentPsi = (1 - data.stability).toFixed(3); 
+           // The bounded stability card loses information for PSI >= 1.
+           // Use measured PSI; reconstruct only for legacy rows lacking raw PSI.
+           const rawPsi = data?.metrics?.psi?.value;
+           const currentPsi = (Number.isFinite(rawPsi) ? rawPsi : 1 - data.stability).toFixed(3);
            const newPoint = { time: timeLabel, psi: parseFloat(currentPsi) };
            const newHistory = [...prev, newPoint];
            return newHistory.length > 15 ? newHistory.slice(1) : newHistory;
@@ -221,11 +226,11 @@ export default function ExecutiveDashboard({ modelId }) {
   }, [modelId]);
 
   const fallback = {
-    fairness: metrics?.fairness ?? 88,
-    stability: metrics?.stability ?? 92,
-    security: metrics?.security ?? 75,
-    privacy: metrics?.privacy ?? 95,
-    transparency: metrics?.transparency ?? 81,
+    fairness: metrics?.fairness ?? 'N/A',
+    stability: metrics?.stability ?? 'N/A',
+    security: metrics?.security ?? 'N/A',
+    privacy: metrics?.privacy ?? 'N/A',
+    transparency: metrics?.transparency ?? 'N/A',
     latency: metrics?.latency ?? 410,
     status: metrics?.status ?? 'critical',
     shap: (metrics?.shap && metrics.shap.length > 0) ? metrics.shap : [
@@ -273,19 +278,19 @@ export default function ExecutiveDashboard({ modelId }) {
 
         <Motion.div variants={containerVariants} initial="hidden" animate="show" className="grid grid-cols-1 md:grid-cols-5 gap-6 mb-12">
           <Motion.div variants={itemVariants} whileHover={{ y: -5 }} className="h-full">
-            <AnimatedWaveCard title="Fairness" value={`${fallback.fairness}%`} icon={<Users size={32} />} sub="SPD Metric" gradientColor="linear-gradient(744deg,#a855f7,#7e22ce 60%,#d8b4fe)" />
+            <AnimatedWaveCard title="Fairness" value={fallback.fairness} icon={<Users size={32} />} sub={metrics?.metrics?.statistical_parity?.reason || '1 - absolute SPD'} gradientColor="linear-gradient(744deg,#a855f7,#7e22ce 60%,#d8b4fe)" />
           </Motion.div>
           <Motion.div variants={itemVariants} whileHover={{ y: -5 }} className="h-full">
-            <AnimatedWaveCard title="Stability" value={`${fallback.stability}%`} icon={<Activity size={32} />} sub="PSI Metric" gradientColor="linear-gradient(744deg,#10b981,#047857 60%,#34d399)" />
+            <AnimatedWaveCard title="Stability" value={fallback.stability} icon={<Activity size={32} />} sub="max(0, 1 - PSI)" gradientColor="linear-gradient(744deg,#10b981,#047857 60%,#34d399)" />
           </Motion.div>
           <Motion.div variants={itemVariants} whileHover={{ y: -5 }} className="h-full">
-            <AnimatedWaveCard title="Security" value={`${fallback.security}%`} icon={<Shield size={32} />} sub="Robustness" gradientColor={fallback.status !== 'normal' ? 'linear-gradient(744deg,#ef4444,#b91c1c 60%,#f87171)' : undefined} />
+            <AnimatedWaveCard title="Security" value={fallback.security} icon={<Shield size={32} />} sub="Mean in-distribution rate" gradientColor={fallback.status !== 'normal' ? 'linear-gradient(744deg,#ef4444,#b91c1c 60%,#f87171)' : undefined} />
           </Motion.div>
           <Motion.div variants={itemVariants} whileHover={{ y: -5 }} className="h-full">
-            <AnimatedWaveCard title="Privacy" value={`${fallback.privacy}%`} icon={<Lock size={32} />} sub="Diff-Privacy" gradientColor="linear-gradient(744deg,#c084fc,#9333ea 60%,#e9d5ff)" />
+            <AnimatedWaveCard title="Privacy" value={fallback.privacy} icon={<Lock size={32} />} sub={metrics?.metrics?.privacy_score?.reason || 'Non-unique record share'} gradientColor="linear-gradient(744deg,#c084fc,#9333ea 60%,#e9d5ff)" />
           </Motion.div>
           <Motion.div variants={itemVariants} whileHover={{ y: -5 }} className="h-full">
-            <AnimatedWaveCard title="Transparency" value={`${fallback.transparency}%`} icon={<Zap size={32} />} sub="Explainability" gradientColor="linear-gradient(744deg,#f59e0b,#b45309 60%,#fbbf24)" />
+            <AnimatedWaveCard title="Transparency" value={fallback.transparency} icon={<Zap size={32} />} sub="Attribution spread" gradientColor="linear-gradient(744deg,#f59e0b,#b45309 60%,#fbbf24)" />
           </Motion.div>
         </Motion.div>
 

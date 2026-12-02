@@ -1,10 +1,12 @@
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 import pandas as pd
 import numpy as np
 
 class StatisticalParity:
     """
-    Computes Statistical Parity Difference.
+    Maximum absolute difference of group mean predictions (unsigned SPD).
+    For favourable-outcome probabilities/labels in [0, 1], disparity is in
+    [0, 1] and higher is worse. Missing comparative evidence returns None.
     Supports:
     - single categorical protected attribute
     - multiple categorical protected attributes
@@ -15,10 +17,16 @@ class StatisticalParity:
     def compute(
         df: pd.DataFrame,
         prediction_column: str,
-        protected_attributes: Dict[str, Any],
-    ) -> float:
+        protected_attributes: Optional[Dict[str, Any]],
+    ) -> Optional[float]:
+        if not protected_attributes or df.empty:
+            return None
+        if not np.isfinite(df[prediction_column].to_numpy(dtype=float)).all():
+            raise ValueError("Statistical parity requires finite predictions")
         attr_type = protected_attributes["type"]
         columns = protected_attributes["columns"]
+        if not columns or df[columns].isnull().any().any():
+            return None
 
         group_rates = {}
 
@@ -29,6 +37,8 @@ class StatisticalParity:
                     .mean()
                     .to_dict()
                 )
+                if len(rates) < 2:
+                    return None
 
                 for group_name, rate in rates.items():
                     group_rates[f"{col}={group_name}"] = rate
@@ -45,9 +55,11 @@ class StatisticalParity:
             raise ValueError("Invalid protected attribute type.")
 
         if len(group_rates) < 2:
-            return 0.0
+            return None
 
         rates = list(group_rates.values())
+        if not np.isfinite(rates).all():
+            raise ValueError("Statistical parity requires finite group means")
         max_diff = 0.0
 
         for i in range(len(rates)):

@@ -204,24 +204,26 @@ def _write_artifact(artifact_dir: str, filename: str, file_bytes: bytes) -> str:
     """
     Write *file_bytes* atomically to *artifact_dir*/*filename*.
 
-    Uses a sibling temp file + os.replace() so a partial write never leaves a
-    corrupt file at the final path.
+    Publishes a complete sibling temporary file with a no-clobber hard link;
+    an existing artifact is never replaced.
 
     Returns the absolute path of the saved file.
     """
+    # Uploaded names must be a single filename on Windows and POSIX.
+    if (not filename or filename in {'.', '..'} or '/' in filename
+            or '\\' in filename or ':' in filename or '\x00' in filename):
+        raise ArtifactPathError('Artifact filename must be a single safe filename.')
     final_path = os.path.join(artifact_dir, filename)
-    tmp_path = final_path + ".tmp"
+    descriptor, tmp_path = tempfile.mkstemp(dir=artifact_dir, suffix='.tmp')
     try:
-        with open(tmp_path, "wb") as fh:
+        with os.fdopen(descriptor, "wb") as fh:
             fh.write(file_bytes)
-        os.replace(tmp_path, final_path)  # atomic on POSIX; best-effort on Windows
-    except Exception:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        raise
+        # Same-filesystem hard link publishes complete bytes without replacing
+        # an existing file. Both Windows NTFS and supported POSIX filesystems
+        # support this; unsupported filesystems fail closed.
+        os.link(tmp_path, final_path)
+    finally:
+        os.remove(tmp_path)
 
     logger.info("Artifact saved: %s (%d bytes)", final_path, len(file_bytes))
     return os.path.abspath(final_path)

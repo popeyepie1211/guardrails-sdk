@@ -1,5 +1,6 @@
 
 from typing import Dict, List
+import math
 from guardrail_ai.core.exceptions import ThresholdConfigurationError
 from guardrail_ai.config import DOMAIN_CONFIG
 
@@ -19,6 +20,10 @@ class ThresholdEvaluator:
         history: List[str] = None,
     ) -> dict:
 
+        if not all(math.isfinite(number) for number in (value, mean, std)) or std < 0:
+            raise ThresholdConfigurationError("Threshold inputs must be finite, with nonnegative std")
+        if direction not in {"upper", "lower", "two-sided"}:
+            raise ThresholdConfigurationError(f"Invalid direction: {direction}")
         if domain not in ThresholdEvaluator.DOMAIN_CONFIG:
             raise ThresholdConfigurationError(f"Unsupported domain: {domain}")
 
@@ -96,7 +101,11 @@ class ThresholdEvaluator:
                      )
 
            if status in ["warning", "critical"]:
-                if value > mean + (k * 3 * std):   # extreme deviation
+                extreme = (
+                    direction in {"upper", "two-sided"} and value > mean + k * 3 * std
+                    or direction in {"lower", "two-sided"} and value < mean - k * 3 * std
+                )
+                if extreme:
                     status = "critical"
 
                 elif failures < persistence_required:

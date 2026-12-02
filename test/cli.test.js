@@ -8,10 +8,17 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
 const cli = resolve('bin/guardrail.js');
+const operatorToken = randomBytes(32).toString('hex');
 
 async function run(cwd, ...args) {
+  return runWithEnv(cwd, args, { GUARDRAIL_REGISTRATION_TOKEN: operatorToken });
+}
+
+async function runWithEnv(cwd, args, environment) {
   return new Promise((resolveRun, reject) => {
-    const child = spawn(process.execPath, [cli, ...args], { cwd });
+    const child = spawn(process.execPath, [cli, ...args], {
+      cwd, env: { ...process.env, ...environment },
+    });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (chunk) => { stdout += chunk; });
@@ -53,7 +60,7 @@ async function mockServer(reply, fn) {
     for await (const chunk of req) chunks.push(chunk);
     request = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() };
     const result = reply(request);
-    res.writeHead(result.status, { 'content-type': 'application/json' });
+    res.writeHead(result.status, { 'content-type': 'application/json', ...result.headers });
     res.end(typeof result.body === 'string' ? result.body : JSON.stringify(result.body));
   });
   await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
@@ -139,6 +146,8 @@ test('registration sends backend multipart fields and prints key once without wr
 
       const result = await run(dir, 'register');
       assert.equal(result.code, 0, result.stderr);
+      assert.equal(getRequest().headers.authorization, `Bearer ${operatorToken}`);
+      assert.ok(!getRequest().body.includes(operatorToken));
       assert.match(result.stdout, /Model registered successfully/);
       assert.equal(result.stdout.split(apiKey).length - 1, 1);
       assert.match(result.stdout, /shown only once/);
@@ -170,6 +179,8 @@ test('registration sends backend multipart fields and prints key once without wr
 
 for (const [label, status, body, expected] of [
   ['duplicate', 409, { detail: 'duplicate' }, /already exists.*409/],
+  ['unauthorized', 401, { detail: operatorToken }, /authorization failed.*401/],
+  ['forbidden', 403, { detail: operatorToken }, /authorization failed.*403/],
   ['validation', 422, { detail: 'Invalid domain' }, /Invalid domain/],
   ['server', 500, { detail: 'internal error' }, /HTTP 500/],
   ['malformed success', 201, { model_id: 'test_model' }, /incomplete success response/],
@@ -183,6 +194,7 @@ for (const [label, status, body, expected] of [
         assert.equal(result.code, 1);
         assert.match(result.stderr, expected);
         assert.doesNotMatch(result.stdout, /API Key:/);
+        assert.ok(!result.stderr.includes(operatorToken));
       });
     });
   });
@@ -195,5 +207,59 @@ test('connection failure is actionable and does not print a key', async () => {
     assert.equal(result.code, 1);
     assert.match(result.stderr, /check model status before retrying/);
     assert.doesNotMatch(result.stdout, /API Key:/);
+  });
+});
+
+test('operator credential is required from environment and rejected in config', async () => {
+  await project(async ({ dir, config, save }) => {
+    await save();
+    const missing = await runWithEnv(dir, ['register'], { GUARDRAIL_REGISTRATION_TOKEN: undefined });
+    assert.equal(missing.code, 2);
+    assert.match(missing.stderr, /Set GUARDRAIL_REGISTRATION_TOKEN/);
+    config.registrationToken = operatorToken;
+    await save();
+    const unsafe = await run(dir, 'register');
+    assert.equal(unsafe.code, 2);
+    assert.ok(!unsafe.stderr.includes(operatorToken));
+  });
+});
+
+test('registration never forwards operator credentials through redirects', async () => {
+  await mockServer(() => ({ status: 201, body: {} }), async (target, targetRequest) => {
+    await mockServer(() => ({ status: 307, headers: { location: target }, body: {} }), async (base) => {
+      await project(async ({ dir, config, save }) => {
+        config.apiBaseUrl = base;
+        await save();
+        const result = await run(dir, 'register');
+        assert.equal(result.code, 1);
+        assert.equal(targetRequest(), undefined);
+        assert.ok(!result.stderr.includes(operatorToken));
+      });
+    });
+  });
+});
+
+test('server validation errors cannot echo the operator credential', async () => {
+  await mockServer(() => ({ status: 422, body: { detail: `Invalid ${operatorToken}` } }), async (base) => {
+    await project(async ({ dir, config, save }) => {
+      config.apiBaseUrl = base;
+      config.quasi_identifier_columns = [];
+      await save();
+      const result = await run(dir, 'register');
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /HTTP 422/);
+      assert.ok(!result.stderr.includes(operatorToken));
+    });
+  });
+});
+
+test('operator credentials require HTTPS outside loopback development', async () => {
+  await project(async ({ dir, config, save }) => {
+    config.apiBaseUrl = 'http://registration.example.invalid';
+    await save();
+    const result = await run(dir, 'register');
+    assert.equal(result.code, 2);
+    assert.match(result.stderr, /HTTPS/);
+    assert.ok(!result.stderr.includes(operatorToken));
   });
 });

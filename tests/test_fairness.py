@@ -112,8 +112,8 @@ def test_statistical_parity_single_group():
         },
     )
 
-    # Only one group → no disparity
-    assert result == 0.0
+    # One group cannot establish a comparative fairness measurement.
+    assert result is None
 
 
 

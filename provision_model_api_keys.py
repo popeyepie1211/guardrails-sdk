@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 import psycopg
+from guardrail_ai.core.database import connect_database
 from dotenv import load_dotenv
 
 from guardrail_ai.core.api_keys import generate_api_key, hash_api_key, verify_api_key
@@ -69,13 +70,7 @@ def provision(model_ids: list[str], env_file: Path) -> list[tuple[str, str]]:
     load_dotenv(dotenv_path=env_file, override=False)
     pepper = os.getenv("API_KEY_PEPPER")
 
-    connection = psycopg.connect(
-        user=os.getenv("DB_USER", "postgres"),
-        password=os.getenv("DB_PASSWORD", "password"),
-        host=os.getenv("DB_HOST", "127.0.0.1"),
-        port=os.getenv("DB_PORT", "5432"),
-        dbname=os.getenv("DB_NAME", "postgres"),
-    )
+    connection = connect_database()
     provisioned: list[tuple[str, str]] = []
     env_updates: dict[str, str] = {}
 

@@ -13,7 +13,7 @@ METRIC_LABELS = {
     "gini": "Gini Coefficient",
     "statistical_parity": "Statistical Parity",
     "privacy_score": "Privacy Score",
-    "shap_importance": "SHAP Transparency",
+    "shap_importance": "SHAP Attribution Spread",
     "transparency": "Transparency",
 }
 
@@ -32,11 +32,11 @@ METRIC_DIRECTIONS = {
     "statistical_parity": "upper",
     "gini": "upper",
     "psi": "upper",
-    "linf": "lower",
+    "linf": "upper",
     "ood_score": "upper",
-    "privacy_score": "upper",
-    "shap_importance": "upper",
-    "transparency": "upper",
+    "privacy_score": "lower",
+    "shap_importance": "two-sided",
+    "transparency": "two-sided",
 }
 
 
@@ -64,6 +64,8 @@ class GovernanceReportBuilder:
             "generated_at": generated_at.isoformat(),
             "framework_version": self.FRAMEWORK_VERSION,
             "digital_judge_version": self.DIGITAL_JUDGE_VERSION,
+            "confidence_semantics": "Rule-derived support, not a calibrated probability of correctness or prediction accuracy.",
+            "evidence_freshness": "historical" if governance_result.get("evidence_is_current") is False else "current",
             "environment": governance_result.get("environment", "Production"),
             "model_id": governance_result.get("model_id", "UNKNOWN_MODEL"),
             "domain": decision_dict.get("domain", governance_result.get("domain", "standard")),
@@ -76,8 +78,9 @@ class GovernanceReportBuilder:
                 "verdict": decision_dict["verdict"],
             },
             "metric_evidence_note": (
-                "Normal metrics are included to provide complete governance context "
-                "and show which monitored dimensions remain stable."
+                "Metrics are the last committed historical observations, not new measurements during silence."
+                if governance_result.get("evidence_is_current") is False else
+                "Evaluated metrics and explicit availability states describe observed monitoring coverage."
             ),
             "metric_evidence": metric_evidence,
             "metric_evidence_by_category": self._group_metric_evidence(metric_evidence),
@@ -123,7 +126,7 @@ class GovernanceReportBuilder:
             "Diagnosis",
             f"- Diagnosis: {diagnosis['label']}",
             f"- Severity: {diagnosis['severity']}",
-            f"- Confidence: {diagnosis['confidence']}",
+            f"- Rule-derived support (not calibrated): {diagnosis['confidence']}",
             "",
             "Verdict",
             diagnosis["verdict"],
@@ -201,6 +204,8 @@ class GovernanceReportBuilder:
             return "CRITICAL"
         if severity == "HIGH":
             return "UNHEALTHY"
+        if decision.get("diagnosis") == "INSUFFICIENT_EVIDENCE":
+            return "INCOMPLETE"
         if severity == "MEDIUM":
             return "DEGRADED"
         if severity == "LOW":
@@ -238,6 +243,8 @@ class GovernanceReportBuilder:
                 "value": self._round(result.get("value")),
                 "threshold": self._threshold_summary(metric_name, result),
                 "status": str(result.get("status", "unknown")).upper(),
+                "availability": result.get("availability"),
+                "reason": result.get("reason"),
             })
 
         return evidence
@@ -308,7 +315,10 @@ class GovernanceReportBuilder:
                     continue
 
                 for target_name in node.get("downstream", []):
-                    if source_name in affected_names and target_name in affected_names:
+                    target = nodes.get(target_name, {})
+                    if (source_name in affected_names and target_name in affected_names
+                            and node.get("downstream_weights", {}).get(target_name, 1.0) >= 0.5
+                            and target.get("inherited_status", "unknown") != "green"):
                         propagation_edges.append({
                             "source": source_name,
                             "target": target_name,
@@ -351,10 +361,20 @@ class GovernanceReportBuilder:
             "critical_nodes": critical_nodes,
             "warning_nodes": warning_nodes,
             "propagation_edges": propagation_edges,
+            "timed_out_nodes": [name for name, node in nodes.items()
+                                if isinstance(node, dict) and node.get("heartbeat", {}).get("state") == "timed_out"] if isinstance(nodes, dict) else [],
         }
 
     def _governance_impact(self, diagnosis: str):
         impact_map = {
+            "TELEMETRY_TIMEOUT": [
+                "Previously observed telemetry is overdue; current model activity is not established.",
+                "Confirm expected activity and telemetry delivery before concluding that a service has failed.",
+            ],
+            "INSUFFICIENT_EVIDENCE": [
+                "Unavailable dimensions have not been assessed; complete governance health is not established.",
+                "Review observed alerts and the recorded missing-evidence reasons.",
+            ],
             "SYSTEMIC_DATA_DRIFT": [
                 "Reduced prediction reliability due to production-baseline distribution mismatch.",
                 "Increased risk of model degradation under unseen input patterns.",

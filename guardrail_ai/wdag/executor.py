@@ -21,7 +21,6 @@ class WDAGExecutor:
     # Execute a node
     # -----------------------------
     def run(self, node_name: str, df: pd.DataFrame) -> Dict[str, Any]:
-        self.heartbeat.ping(node_name)
         node = self.graph.get_node(node_name)
 
         try:
@@ -32,6 +31,8 @@ class WDAGExecutor:
 
             metrics = result["metrics"]
             overall_status = result["overall_status"]
+            if overall_status not in {"normal", "warning", "critical"} or not metrics:
+                raise ValueError("No valid batch evaluation evidence")
 
             # -----------------------------
             # Update node
@@ -42,13 +43,29 @@ class WDAGExecutor:
             "warning": "warning",
             "critical": "critical"
 }
-            node.update_status(status_map.get(overall_status, "green"))
+            node.assessment_complete = all(
+                isinstance(item, dict) and item.get("availability", "AVAILABLE") == "AVAILABLE"
+                and item.get("status") in {"normal", "warning", "critical"}
+                for item in metrics.values()
+            )
+            recovery_evidence = all(
+                isinstance(item, dict) and (
+                    item.get("availability", "AVAILABLE") == "NOT_APPLICABLE"
+                    or item.get("status") in {"normal", "warning", "critical"}
+                ) for item in metrics.values()
+            )
+            # Inapplicable dimensions are not healthy observations, but also
+            # cannot prevent recovery of applicable risks forever. Insufficient
+            # applicable evidence must not clear a prior direct alert.
+            if (recovery_evidence or overall_status == "critical" or node.direct_status == "green"
+                    or overall_status == "warning" and node.direct_status != "critical"):
+                node.update_status(status_map[overall_status])
+            self.heartbeat.ping(node_name)
 
             # -----------------------------
             # If critical → propagate
             # -----------------------------
-            if overall_status == "critical":
-                self.graph.propagate_impact(node)
+            self.graph.propagate_impact(node)
             
             return {
                 "node": node_name,
