@@ -31,7 +31,7 @@ from guardrail_ai.core.database import connect_database
 import psycopg
 from psycopg.rows import dict_row
 from datetime import datetime, timezone
-from typing import Dict, List, Any, Optional, Callable
+from typing import Dict, List, Any, Optional
 import redis
 from redis import Redis
 import time

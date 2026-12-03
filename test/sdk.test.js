@@ -66,11 +66,13 @@ test('transport: 401 auth failure makes exactly one attempt and reports auth', a
   const { url, requests } = await endpoint(t, () => ({ status: 401, body: { message: 'Unauthorized' } }));
   const failures = [];
   const transport = new Transport({ apiKey: 'wrong', modelId: 'model-a', endpoint: url,
-    onError: (error, context) => failures.push({ status: error.response.status, context }) });
+    onError: (error, context) => failures.push({ error, status: error.response.status, context }) });
   assert.equal(await transport.sendBatch([{ eventId: 'one' }]), false);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].headers['x-api-key'], 'wrong');
   assert.deepEqual(failures.map(f => [f.status, f.context.type, f.context.modelId]), [[401, 'auth', 'model-a']]);
+  assert.deepEqual(Object.keys(failures[0].error), ['response']);
+  assert.doesNotMatch(JSON.stringify(failures[0].error), /wrong|headers|config/);
   assert.equal(failures[0].context.batchId, requests[0].body.batchId);
 });
 
@@ -100,7 +102,7 @@ test('transport: 5xx retries after a real 1s delay, then succeeds', async t => {
   assert.deepEqual(failures, []);
 });
 
-test('transport: 422 validation failure makes one attempt and reports response body', async t => {
+test('transport: 422 validation failure reports status without the response body', async t => {
   const { url, requests } = await endpoint(t, () => ({ status: 422, body: { detail: 'invalid event' } }));
   const failures = [];
   const messages = [];
@@ -116,8 +118,52 @@ test('transport: 422 validation failure makes one attempt and reports response b
   assert.equal(requests.length, 1);
   assert.equal(failures[0].status, 422);
   assert.equal(failures[0].context.type, 'validation');
-  assert.match(messages[0], /invalid event/);
+  assert.match(messages[0], /HTTP 422/);
+  assert.doesNotMatch(messages[0], /invalid event/);
 });
+
+for (const [label, status, code] of [
+  ['server', 503, undefined],
+  ['network', undefined, 'ECONNRESET'],
+  ['timeout', undefined, 'ECONNABORTED'],
+]) {
+  test(`transport: ${label} errors and callback failures cannot leak nested credentials`, async () => {
+    const fixture = 'sdk-fixture-credential';
+    const raw = Object.assign(new Error(fixture), {
+      code, config: { headers: { 'X-API-KEY': fixture } },
+      request: { headers: { 'X-API-KEY': fixture } },
+      response: status ? { status, data: { detail: fixture } } : undefined,
+      cause: new Error(fixture),
+    });
+    const failures = [];
+    const messages = [];
+    const transport = new Transport({ apiKey: fixture, modelId: 'model-a', maxRetries: 0,
+      onError: async (error, context) => {
+        failures.push({ error, context });
+        throw new Error(fixture);
+      } });
+    transport.api.post = async () => { throw raw; };
+    const originalError = console.error;
+    console.error = (...args) => messages.push(args.join(' '));
+    try {
+      assert.equal(await transport.sendBatch([{}]), false);
+    } finally {
+      console.error = originalError;
+    }
+    const [{ error, context }] = failures;
+    assert.ok(error instanceof Error);
+    assert.equal(context.type, 'network');
+    assert.equal(error.response?.status, status);
+    assert.equal(error.code, label === 'timeout' ? 'ETIMEDOUT' : undefined);
+    assert.equal(error.cause, undefined);
+    assert.equal(error.request, undefined);
+    assert.equal(error.config, undefined);
+    assert.doesNotMatch(JSON.stringify({ error, context }), new RegExp(fixture));
+    assert.doesNotMatch(error.stack, new RegExp(fixture));
+    assert.doesNotMatch(messages.join('\n'), new RegExp(fixture));
+    assert.match(messages.at(-1), /callback failed/);
+  });
+}
 
 test('transport: exhausted network retries make four attempts with 1s, 2s, 4s backoff', async t => {
   const { url, requests } = await endpoint(t, () => ({ status: 503, body: { message: 'unavailable' } }));
@@ -210,6 +256,88 @@ test('Guardrail reports adapter failures without changing model result', async (
   assert.deepEqual(failures[0].context, { type: 'adapter', modelId: 'model-a' });
   assert.equal(sdk.buffer.queue.length, 0);
   await sdk.shutdown();
+});
+
+test('shutdown closes an empty buffer and preserves subsequent predictions and model errors', async () => {
+  const failures = [];
+  const sdk = new Guardrail();
+  sdk.init({ apiKey: 'fixture', modelId: 'closed-model',
+    onError: (error, context) => {
+      failures.push({ error, context });
+      throw new Error('callback fixture');
+    } });
+  sdk.transport.api.post = async () => assert.fail('closed buffer sent telemetry');
+  const modelError = new Error('application failure');
+  const result = { value: 37 };
+  const wrapped = sdk.wrap({ predict: input => {
+    if (!input) throw modelError;
+    return result;
+  } });
+  const shutdown = sdk.shutdown();
+  assert.strictEqual(sdk.shutdown(), shutdown);
+  assert.equal(await shutdown, true);
+  assert.equal(sdk.buffer.timer, null);
+  assert.strictEqual(await wrapped.predict({}), result);
+  await assert.rejects(wrapped.predict(null), error => error === modelError);
+  assert.deepEqual(sdk.buffer.queue, []);
+  assert.equal(await sdk.flush(), true);
+  assert.deepEqual(failures.map(({ context }) => context), [{ type: 'shutdown', modelId: 'closed-model' }]);
+});
+
+test('shutdown drains queued and in-flight telemetry and reports any failed delivery', async () => {
+  const sdk = new Guardrail();
+  sdk.init({ apiKey: 'fixture', modelId: 'draining-model', batchSize: 2, maxRetries: 0 });
+  const deliveries = [];
+  let failInFlight;
+  sdk.transport.api.post = async (_, body) => {
+    deliveries.push(body.payload.map(event => event.prediction.value));
+    if (deliveries.length === 1) {
+      await new Promise((_, reject) => { failInFlight = reject; });
+    }
+    return { status: 201 };
+  };
+  const wrapped = sdk.wrap({ predict: value => value });
+  await wrapped.predict(1);
+  await wrapped.predict(2);
+  await wrapped.predict(3);
+  assert.deepEqual(deliveries, [[1, 2]]);
+  const shutdown = sdk.shutdown();
+  assert.equal(await wrapped.predict(4), 4);
+  await new Promise(setImmediate);
+  assert.deepEqual(deliveries, [[1, 2], [3]]);
+  assert.equal(sdk.buffer.pending.size, 1);
+  failInFlight(new Error('fixture network failure'));
+  assert.equal(await shutdown, false);
+  assert.equal(await sdk.shutdown(), false);
+  assert.equal(sdk.buffer.pending.size, 0);
+  assert.deepEqual(sdk.buffer.queue, []);
+});
+
+test('reinitialization keeps old deliveries separate and restores capture with an existing wrapper', async () => {
+  const sdk = new Guardrail();
+  sdk.init({ apiKey: 'old-fixture', modelId: 'old-model' });
+  const deliveries = [];
+  let finishDelivery;
+  sdk.transport.api.post = (_, body) => new Promise(resolve => {
+    deliveries.push(body);
+    finishDelivery = () => resolve({ status: 201 });
+  });
+  let finishPrediction;
+  const wrapped = sdk.wrap({ predict: value => value ?? new Promise(resolve => { finishPrediction = resolve; }) });
+  await wrapped.predict(1);
+  const late = wrapped.predict();
+  const oldShutdown = sdk.shutdown();
+  sdk.init({ apiKey: 'new-fixture', modelId: 'new-model' });
+  sdk.transport.api.post = async (_, body) => { deliveries.push(body); return { status: 201 }; };
+  await wrapped.predict(2);
+  finishPrediction(3);
+  assert.equal(await late, 3);
+  assert.equal(await sdk.flush(), true);
+  finishDelivery();
+  assert.equal(await oldShutdown, true);
+  assert.equal(await sdk.shutdown(), true);
+  assert.deepEqual(deliveries.map(body => [body.modelId, body.payload.map(row => row.prediction.value)]),
+    [['old-model', [1]], ['new-model', [2]]]);
 });
 
 test('Guardrail init options reach transport and report auth failure', async t => {

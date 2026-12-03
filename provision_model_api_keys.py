@@ -10,7 +10,6 @@ import secrets
 import tempfile
 from pathlib import Path
 
-import psycopg
 from guardrail_ai.core.database import connect_database
 from dotenv import load_dotenv
 

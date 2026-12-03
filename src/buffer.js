@@ -9,6 +9,7 @@ export class DataBuffer {
     this.queue = [];
     this.onFlush = onFlush;
     this.pending = new Set();
+    this.closed = false;
     this.maxBatchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
     this.flushInterval = options.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
     this.maxQueueLimit = options.maxQueueLimit ?? DEFAULT_MAX_QUEUE_LIMIT;
@@ -21,6 +22,7 @@ export class DataBuffer {
    * Pushes new prediction data into the queue
    */
   push(data) {
+    if (this.closed) return;
     // Safety Check: If the buffer is overflowing (backend down?), drop the oldest
     if (this.queue.length >= this.maxQueueLimit) {
       console.warn("⚠️ [Guardrail SDK] Buffer Limit Reached. Dropping oldest data point.");
@@ -39,21 +41,27 @@ export class DataBuffer {
    * Clears the queue and sends it to the Transport layer
    */
   async flush() {
-    if (this.queue.length === 0) return Promise.all(this.pending);
-
-    const batchToSend = [...this.queue];
-    this.queue = [];
-
-    const delivery = Promise.resolve().then(() => this.onFlush(batchToSend))
-      .catch(err => console.error('❌ [Guardrail SDK] Flush failed. Data lost for this batch.', err))
-      .finally(() => this.pending.delete(delivery));
-    this.pending.add(delivery);
-    return delivery;
+    if (this.queue.length > 0) {
+      const batchToSend = this.queue;
+      this.queue = [];
+      const delivery = Promise.resolve().then(() => this.onFlush(batchToSend))
+        .catch(() => {
+          console.error('[Guardrail SDK] Flush failed. Data lost for this batch.');
+          return false;
+        })
+        .finally(() => this.pending.delete(delivery));
+      this.pending.add(delivery);
+    }
+    return (await Promise.all(this.pending)).every(result => result !== false);
   }
 
-  async shutdown() {
-    clearInterval(this.timer);
-    await this.flush();
-    await Promise.all(this.pending);
+  shutdown() {
+    if (!this.shutdownPromise) {
+      this.closed = true;
+      clearInterval(this.timer);
+      this.timer = null;
+      this.shutdownPromise = this.flush();
+    }
+    return this.shutdownPromise;
   }
 }

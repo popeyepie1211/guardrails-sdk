@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -14,9 +14,9 @@ async function run(cwd, ...args) {
   return runWithEnv(cwd, args, { GUARDRAIL_REGISTRATION_TOKEN: operatorToken });
 }
 
-async function runWithEnv(cwd, args, environment) {
+async function runWithEnv(cwd, args, environment, nodeArgs = []) {
   return new Promise((resolveRun, reject) => {
-    const child = spawn(process.execPath, [cli, ...args], {
+    const child = spawn(process.execPath, [...nodeArgs, cli, ...args], {
       cwd, env: { ...process.env, ...environment },
     });
     let stdout = '';
@@ -59,8 +59,10 @@ async function mockServer(reply, fn) {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     request = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() };
-    const result = reply(request);
+    const result = await reply(request);
+    if (!result) return;
     res.writeHead(result.status, { 'content-type': 'application/json', ...result.headers });
+    if (result.stallBody) return res.write('{');
     res.end(typeof result.body === 'string' ? result.body : JSON.stringify(result.body));
   });
   await new Promise((resolveListen) => server.listen(0, '127.0.0.1', resolveListen));
@@ -261,5 +263,104 @@ test('operator credentials require HTTPS outside loopback development', async ()
     assert.equal(result.code, 2);
     assert.match(result.stderr, /HTTPS/);
     assert.ok(!result.stderr.includes(operatorToken));
+  });
+});
+
+test('individual and aggregate limits reject oversized artifacts before reading them', async () => {
+  await project(async ({ dir, config, save }) => {
+    const probe = join(dir, 'fail-on-artifact-read.cjs');
+    await writeFile(probe, `
+      const fs = require('node:fs/promises');
+      for (const name of ['open', 'readFile']) {
+        const original = fs[name];
+        fs[name] = (path, ...args) => {
+          if (/\\.(joblib|pkl|csv)$/i.test(path)) process.exit(91);
+          return original(path, ...args);
+        };
+      }
+      require('node:module').syncBuiltinESMExports();
+    `);
+    const MiB = 1024 * 1024;
+    const runLimited = () => runWithEnv(dir, ['register'], {
+      GUARDRAIL_REGISTRATION_TOKEN: operatorToken,
+      MAX_ARTIFACT_SIZE_MB: '1',
+      MAX_REGISTRATION_REQUEST_MB: '1',
+    }, ['--require', probe]);
+    await save();
+    await truncate(join(dir, 'model.joblib'), MiB + 1);
+    const individual = await runLimited();
+    assert.equal(individual.code, 2);
+    assert.match(individual.stderr, /model_file exceeds MAX_ARTIFACT_SIZE_MB/);
+
+    await truncate(join(dir, 'model.joblib'), 512 * 1024);
+    await truncate(join(dir, 'history.csv'), 2 * 1024);
+    for (const [field, name] of Object.entries({
+      preprocessor_file: 'preprocessor.pkl', shap_background_file: 'background.csv'
+    })) {
+      config[field] = name;
+      await writeFile(join(dir, name), '');
+      await truncate(join(dir, name), 255 * 1024);
+    }
+    await save();
+    const aggregate = await runLimited();
+    assert.equal(aggregate.code, 2);
+    assert.match(aggregate.stderr, /MAX_REGISTRATION_REQUEST_MB.*including overhead/);
+  });
+});
+
+test('registration allows a slow successful response within the configured deadline', async () => {
+  const apiKey = `gr_${randomBytes(16).toString('hex')}`;
+  await mockServer(async () => {
+    await new Promise(resolve => setTimeout(resolve, 120));
+    return { status: 201, body: { model_id: 'test_model', api_key: apiKey } };
+  }, async base => {
+    await project(async ({ dir, config, save }) => {
+      config.apiBaseUrl = base;
+      await save();
+      const result = await runWithEnv(dir, ['register'], {
+        GUARDRAIL_REGISTRATION_TOKEN: operatorToken,
+        GUARDRAIL_REGISTRATION_TIMEOUT_MS: '2000',
+      });
+      assert.equal(result.code, 0, result.stderr);
+      assert.equal(result.stdout.split(apiKey).length - 1, 1);
+    });
+  });
+});
+
+for (const phase of ['headers', 'body']) {
+  test(`registration times out waiting for ${phase} without retrying or exposing secrets`, async () => {
+    let attempts = 0;
+    await mockServer(() => {
+      attempts++;
+      return phase === 'body' ? { status: 201, stallBody: true } : undefined;
+    }, async base => {
+      await project(async ({ dir, config, save }) => {
+        config.apiBaseUrl = base;
+        await save();
+        const result = await runWithEnv(dir, ['register'], {
+          GUARDRAIL_REGISTRATION_TOKEN: operatorToken,
+          GUARDRAIL_REGISTRATION_TIMEOUT_MS: '300',
+        });
+        assert.equal(result.code, 1);
+        assert.equal(attempts, 1);
+        assert.match(result.stderr, /timed out.*may have succeeded.*check model status.*before retrying/);
+        assert.ok(!result.stderr.includes(operatorToken));
+        assert.equal(result.stdout, '');
+      });
+    });
+  });
+}
+
+test('registration rejects invalid and excessive timeout overrides locally', async () => {
+  await project(async ({ dir, save }) => {
+    await save();
+    for (const timeout of ['0', '1.5', '3600001']) {
+      const result = await runWithEnv(dir, ['register'], {
+        GUARDRAIL_REGISTRATION_TOKEN: operatorToken,
+        GUARDRAIL_REGISTRATION_TIMEOUT_MS: timeout,
+      });
+      assert.equal(result.code, 2);
+      assert.match(result.stderr, /GUARDRAIL_REGISTRATION_TIMEOUT_MS must be a whole number/);
+    }
   });
 });

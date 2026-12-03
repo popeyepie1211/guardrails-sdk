@@ -195,7 +195,10 @@ export class Guardrail {
   shutdown() {
     if (!this.buffer) return Promise.resolve();
     if (!this.shutdownPromise) {
-      this.shutdownPromise = this.buffer.shutdown().finally(() => activeGuardrails.delete(this));
+      const buffer = this.buffer;
+      this.shutdownPromise = buffer.shutdown().finally(() => {
+        if (this.buffer === buffer) activeGuardrails.delete(this);
+      });
     }
     return this.shutdownPromise;
   }
@@ -216,6 +219,7 @@ export class Guardrail {
 
         if (typeof originalValue === 'function' && sdk.captureMethods.includes(prop)) {
           return async function (...args) {
+            const { buffer, transport } = sdk;
             const start = performance.now(); 
             
             let result;
@@ -226,13 +230,20 @@ export class Guardrail {
               throw modelError; 
             }
 
+            if (buffer.closed) {
+              if (transport.onError) {
+                transport.reportError('Monitoring is shut down; prediction was not captured.',
+                  { type: 'shutdown', modelId: transport.modelId });
+              }
+              return result;
+            }
             
             try {
               const latency = (performance.now() - start).toFixed(4);
               const normalizedInput = deepClone(sdk.inputAdapter(args));
               const normalizedPrediction = deepClone(sdk.predictionAdapter(result));
               
-              sdk.buffer.push({
+              buffer.push({
                 eventId: `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`,
                 modelId: sdk.modelId,
                 timestamp: getTimestamp(),
@@ -253,12 +264,8 @@ export class Guardrail {
                 output: deepClone(result)
               });
             } catch (sdkError) {
-              if (sdk.onError) {
-                try {
-                  sdk.onError(sdkError, { type: 'adapter', modelId: sdk.modelId });
-                } catch (callbackError) {
-                  console.error('[Guardrail SDK] onError callback failed:', callbackError);
-                }
+              if (transport.onError) {
+                void transport.notifyError(sdkError, { type: 'adapter', modelId: transport.modelId });
               } else {
                 console.warn("⚠️ [Guardrail SDK] Failed to capture vitals.", sdkError);
               }

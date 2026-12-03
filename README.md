@@ -39,6 +39,10 @@ Remove-Item Env:GUARDRAIL_REGISTRATION_TOKEN
 
 The CLI calls `POST /api/models/register` with `Authorization: Bearer <operator credential>`. It requires `GUARDRAIL_REGISTRATION_TOKEN` from the process environment, never the JSON config, and refuses redirects. It prints the newly issued, separate model telemetry key once and never saves it. Store that key securely; never commit it. SDK initialization does not register models. `API_KEY_PEPPER` belongs only on the backend and ingestion server.
 
+Before reading artifacts, the CLI checks every required and optional file against `MAX_ARTIFACT_SIZE_MB` (default 500 MiB) and the entire multipart body, including headers and metadata, against `MAX_REGISTRATION_REQUEST_MB` (default 100 MiB). If the operator changed those limits on the server, set the same whole-number values in the CLI environment.
+
+The CLI gives the HTTP upload and response five minutes, including server-side baseline and SHAP computation. Set `GUARDRAIL_REGISTRATION_TIMEOUT_MS` to a whole number from 1 to 3,600,000 for a different deadline. A timed-out request may have registered the model. Check `GET /api/models/{model_id}/status` and reconcile the registration with your operator before retrying. The CLI makes a single attempt.
+
 ### Trusted operator boundary and server configuration
 
 Registration is trusted-operator-only. Missing/incorrect authorization returns 401; missing server token configuration returns 503. Authorization runs before multipart body parsing, artifact loading/storage, baseline generation, database mutation, or key issuance. A constant-time comparison is used. Authorized multipart bodies are bounded by `MAX_REGISTRATION_REQUEST_MB` (default 100 MB aggregate, including overhead); each file is also bounded by `MAX_ARTIFACT_SIZE_MB` (default 500 MB). Configure both limits deliberately. Deploy a reverse proxy with upload, timeout, concurrency and access limits as well.
@@ -116,6 +120,10 @@ console.log(result);
 - `domain`: Model domain (e.g., `lending`, `fraud`, `recommendation`).
 - `predictionType`: Either `binary` or `multiclass`.
 - `nodeName`: Name of the decision node being monitored.
+
+`onError(error, context)` receives SDK errors. Transport errors expose a safe message and, when available, `error.response.status`. Timeouts use `error.code === 'ETIMEDOUT'`. Transport classifications are `auth`, `validation`, and `network` (including server failures and timeouts). The batch ID stays the same across delivery retries.
+
+Await `flush()` to send queued telemetry and wait for batches already in flight. Await `shutdown()` to stop capture and drain those batches with the normal retry policy. Both return `false` if any batch they waited for failed. Calling `shutdown()` again returns the same result. Wrapped predictions keep running after shutdown and report `context.type === 'shutdown'` when an `onError` callback is configured. Call `init()` again to resume capture for new predictions.
 
 ## Architecture
 

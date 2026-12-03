@@ -54,22 +54,21 @@ export class Transport {
         }
         return true;
       } catch (error) {
-        const status = error.response?.status;
+        const status = error?.response?.status;
         const context = { batchId: envelope.batchId, modelId: this.modelId };
         if (status === 401 || status === 403) {
-          this.reportError(error, { ...context, type: 'auth' },
-            `Invalid or missing API key for model ${this.modelId}; batch ${envelope.batchId} dropped (HTTP ${status}).`);
+          this.reportError('Invalid or missing API key; batch dropped.', { ...context, type: 'auth' }, status);
           return false;
         }
         if (status >= 400 && status < 500) {
-          const body = JSON.stringify(error.response.data);
-          this.reportError(error, { ...context, type: 'validation' },
-            `Batch ${envelope.batchId} rejected for model ${this.modelId} (HTTP ${status}); response: ${body}. Data lost.`);
+          this.reportError('Batch rejected; check the event data.', { ...context, type: 'validation' }, status);
           return false;
         }
         if (attempt === this.maxRetries) {
-          this.reportError(error, { ...context, type: 'network' },
-            `Delivery failed after ${attempt + 1} attempts for model ${this.modelId}; batch ${envelope.batchId} data lost: ${error.message}`);
+          const timedOut = error?.code === 'ECONNABORTED' || error?.code === 'ETIMEDOUT';
+          const reason = timedOut ? 'Delivery timed out' : 'Delivery failed';
+          this.reportError(`${reason} after ${attempt + 1} attempts; batch dropped.`,
+            { ...context, type: 'network' }, status, timedOut ? 'ETIMEDOUT' : undefined);
           return false;
         }
         await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
@@ -77,13 +76,21 @@ export class Transport {
     }
   }
 
-  reportError(error, context, message) {
-    console.error(`[Transport:${context.type}] ${message}`);
+  reportError(message, context, status, code) {
+    const hasStatus = Number.isInteger(status) && status >= 100 && status <= 599;
+    const error = new Error(hasStatus ? `${message} (HTTP ${status})` : message);
+    if (hasStatus) error.response = { status };
+    if (code) error.code = code;
+    console.error(`[Guardrail:${context.type}] ${error.message}`);
+    void this.notifyError(error, context);
+  }
+
+  async notifyError(error, context) {
     if (typeof this.onError === 'function') {
       try {
-        this.onError(error, context);
-      } catch (callbackError) {
-        console.error('[Transport] onError callback failed:', callbackError);
+        await this.onError(error, context);
+      } catch {
+        console.error('[Guardrail SDK] onError callback failed.');
       }
     }
   }

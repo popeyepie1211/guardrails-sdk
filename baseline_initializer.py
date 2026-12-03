@@ -30,7 +30,6 @@ from guardrail_ai.core.database import connect_database
 import logging
 import pandas as pd
 import numpy as np
-import psycopg
 from typing import Dict, Any, Optional
 
 # Core Engine Imports

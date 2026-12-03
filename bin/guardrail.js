@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
-import { access, readFile, stat } from 'node:fs/promises';
+import { access, open, readFile, stat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
-import { Blob } from 'node:buffer';
+import { Blob, constants as bufferConstants } from 'node:buffer';
 import { basename, extname, resolve } from 'node:path';
 
 const configName = 'guardrail.config.json';
+const bytesPerMiB = 1024 * 1024;
 const stringFields = ['model_id', 'model_name', 'domain', 'prediction_type'];
 const arrayFields = [
   'feature_columns',
@@ -26,6 +27,15 @@ function inputError(message) {
   return error;
 }
 
+function envInteger(name, fallback, max) {
+  const value = process.env[name]?.trim() ?? String(fallback);
+  const number = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(number) || number < 1 || number > max) {
+    throw inputError(`${name} must be a whole number between 1 and ${max}.`);
+  }
+  return number;
+}
+
 async function localFile(value, field, required) {
   if (value == null && !required) return null;
   if (typeof value !== 'string' || !value.trim()) {
@@ -36,12 +46,34 @@ async function localFile(value, field, required) {
     throw inputError(`${field} must have a ${fileFields[field].join(' or ')} extension.`);
   }
   try {
-    if (!(await stat(file)).isFile()) throw new Error('not a file');
+    const info = await stat(file);
+    if (!info.isFile()) throw new Error('not a file');
     await access(file, fsConstants.R_OK);
+    return { path: file, size: info.size };
   } catch {
     throw inputError(`${field} is missing or unreadable: ${value}`);
   }
-  return file;
+}
+
+async function fileBlob(field, { path, size }) {
+  const bytes = Buffer.allocUnsafe(size + 1);
+  let offset = 0;
+  try {
+    const handle = await open(path, 'r');
+    try {
+      while (offset < bytes.length) {
+        const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+        if (!bytesRead) break;
+        offset += bytesRead;
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    throw inputError(`${field} is missing or unreadable. Check the file and try again.`);
+  }
+  if (offset !== size) throw inputError(`${field} changed size during preparation. Check the file and try again.`);
+  return new Blob([bytes.subarray(0, size)]);
 }
 
 function validationDetail(body, operatorToken) {
@@ -99,9 +131,17 @@ async function register() {
     throw inputError(`apiBaseUrl must use HTTPS, or HTTP on loopback for local development, in ${configName}.`);
   }
 
-  const files = {};
+  const maxFileMB = envInteger('MAX_ARTIFACT_SIZE_MB', 500, Math.floor((bufferConstants.MAX_LENGTH - 1) / bytesPerMiB));
+  const maxRequestMB = envInteger('MAX_REGISTRATION_REQUEST_MB', 100, Math.floor(Number.MAX_SAFE_INTEGER / bytesPerMiB));
+  const timeoutMs = envInteger('GUARDRAIL_REGISTRATION_TIMEOUT_MS', 300_000, 3_600_000);
+  const files = [];
   for (const field of Object.keys(fileFields)) {
-    files[field] = await localFile(config[field], field, field === 'model_file' || field === 'historical_data_file');
+    const file = await localFile(config[field], field, field === 'model_file' || field === 'historical_data_file');
+    if (!file) continue;
+    if (file.size > maxFileMB * bytesPerMiB) {
+      throw inputError(`${field} exceeds MAX_ARTIFACT_SIZE_MB (${maxFileMB} MiB). Use a smaller file or match the operator's server limit.`);
+    }
+    files.push([field, file]);
   }
 
   const operatorToken = process.env.GUARDRAIL_REGISTRATION_TOKEN;
@@ -126,17 +166,27 @@ async function register() {
     }
     form.append('protected_attributes', JSON.stringify(config.protected_attributes));
   }
-  for (const [field, file] of Object.entries(files)) {
-    if (file) form.append(field, new Blob([await readFile(file)]), basename(file));
+  // Measure the native encoder's headers, boundaries and metadata using empty files.
+  for (const [field, file] of files) form.append(field, new Blob(), basename(file.path));
+  const overhead = (await new Response(form).arrayBuffer()).byteLength;
+  const fileBytes = files.reduce((total, [, file]) => total + file.size, 0);
+  if (overhead + fileBytes > maxRequestMB * bytesPerMiB) {
+    throw inputError(`Multipart upload exceeds MAX_REGISTRATION_REQUEST_MB (${maxRequestMB} MiB including overhead). Use smaller files or match the operator's server limit.`);
+  }
+  for (const [field, file] of files) {
+    form.set(field, await fileBlob(field, file), basename(file.path));
   }
 
+  const signal = AbortSignal.timeout(timeoutMs);
+  const timeoutError = new Error('Registration timed out. It may have succeeded; check model status and reconcile with your operator before retrying.');
   let response;
   try {
     response = await fetch(endpoint, {
-      method: 'POST', body: form, redirect: 'error',
+      method: 'POST', body: form, redirect: 'error', signal,
       headers: { Authorization: `Bearer ${operatorToken}` },
     });
   } catch {
+    if (signal.aborted) throw timeoutError;
     throw new Error('Could not reach the registration server. The request may have succeeded; check model status before retrying.');
   }
   if (response.status === 409) throw new Error('Model ID already exists (HTTP 409). Choose a different model_id.');
@@ -150,6 +200,7 @@ async function register() {
   try {
     body = await response.json();
   } catch {
+    if (signal.aborted) throw timeoutError;
     throw new Error(`Registration server returned an invalid response (HTTP ${response.status}).`);
   }
   if (response.status === 201) {
