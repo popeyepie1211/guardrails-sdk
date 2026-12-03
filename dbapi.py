@@ -222,7 +222,7 @@ def get_vitals_history(
         
         if model_id:
             query = """
-                SELECT time, model_id, fairness, stability, security, privacy, transparency, status, sample_size, metrics
+                SELECT time, model_id, batch_id, fairness, stability, security, privacy, transparency, status, sample_size, metrics
                 FROM model_vitals 
                 WHERE model_id = %s AND time >= %s
                 ORDER BY time DESC 
@@ -231,7 +231,7 @@ def get_vitals_history(
             cursor.execute(query, (model_id, cutoff_time, limit))
         else:
             query = """
-                SELECT time, model_id, fairness, stability, security, privacy, transparency, status, sample_size, metrics
+                SELECT time, model_id, batch_id, fairness, stability, security, privacy, transparency, status, sample_size, metrics
                 FROM model_vitals 
                 WHERE time >= %s
                 ORDER BY time DESC 

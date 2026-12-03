@@ -1,11 +1,11 @@
-import React, { useState, useEffect, Fragment } from 'react';
+import React, { useState, Fragment } from 'react';
 import { motion as Motion, AnimatePresence } from 'framer-motion';
 import {
   Shield, AlertTriangle, Activity, ChevronDown, ChevronRight,
   Clock, GitBranch, Users, Zap, FileText, ArrowRight
 } from 'lucide-react';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || '';
+import { formatObservationTime, useDashboardApi } from './dashboardData';
 
 // ── Health → color mapping (reuses existing palette: red, orange, amber, yellow, emerald) ──
 const HEALTH_CONFIG = {
@@ -70,7 +70,7 @@ const SkeletonCard = () => (
 // ══════════════════════════════════════════════
 
 const GovernanceHealth = ({ health, diagnosis, severity, time }) => {
-  const config = HEALTH_CONFIG[health] || HEALTH_CONFIG.HEALTHY;
+  const config = HEALTH_CONFIG[health] || HEALTH_CONFIG.INCOMPLETE;
   return (
     <GlassCard className={`${config.glow}`}>
       <div className="flex items-center justify-between flex-wrap gap-4">
@@ -83,18 +83,18 @@ const GovernanceHealth = ({ health, diagnosis, severity, time }) => {
           </div>
           <div>
             <span className={`text-[10px] font-black px-3 py-1 rounded-md border uppercase tracking-widest ${config.bg} ${config.border} ${config.text}`}>
-              {health}
+              {health ?? 'Unavailable'}
             </span>
           </div>
           <div className="text-white">
-            <span className="text-lg font-bold">{(diagnosis || '').replace(/_/g, ' ')}</span>
-            <span className="text-orange-200/50 text-xs ml-3">Severity: {severity}</span>
+            <span className="text-lg font-bold">{diagnosis?.replaceAll('_', ' ') ?? 'Unavailable'}</span>
+            <span className="text-orange-200/50 text-xs ml-3">Severity: {severity ?? 'Unavailable'}</span>
           </div>
         </div>
         {time && (
           <div className="flex items-center gap-2 text-xs text-orange-200/40">
             <Clock size={12} />
-            {new Date(time).toLocaleString()}
+            {formatObservationTime(time)}
           </div>
         )}
       </div>
@@ -107,17 +107,17 @@ const DiagnosisSummary = ({ diagnosis, severity, confidence, verdict }) => (
     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
       <div>
         <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Diagnosis</div>
-        <div className="text-white font-bold text-sm">{(diagnosis || '').replace(/_/g, ' ')}</div>
+        <div className="text-white font-bold text-sm">{diagnosis?.replaceAll('_', ' ') ?? 'Unavailable'}</div>
       </div>
       <div>
         <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Severity</div>
-        <div className={`text-sm font-bold ${severity === 'CRITICAL' ? 'text-red-400' : severity === 'HIGH' ? 'text-orange-400' : severity === 'MEDIUM' ? 'text-amber-400' : 'text-emerald-400'}`}>
+        <div className={`text-sm font-bold ${severity === 'CRITICAL' ? 'text-red-400' : severity === 'HIGH' ? 'text-orange-400' : severity === 'MEDIUM' ? 'text-amber-400' : 'text-slate-300'}`}>
           {severity}
         </div>
       </div>
       <div>
         <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Rule support (uncalibrated)</div>
-        <div className="text-white font-bold text-sm">{confidence != null ? `${(confidence * 100).toFixed(0)}%` : '—'}</div>
+        <div className="text-white font-bold text-sm">{Number.isFinite(confidence) ? `${(confidence * 100).toFixed(0)}%` : '—'}</div>
       </div>
     </div>
     {verdict && (
@@ -153,7 +153,7 @@ const MetricEvidenceTable = ({ evidence }) => {
                     {item.status}
                   </span>
                 </td>
-                <td className="py-2.5 px-3 text-white font-mono">{item.strength != null ? item.strength.toFixed(2) : '—'}</td>
+                <td className="py-2.5 px-3 text-white font-mono">{Number.isFinite(item.strength) ? item.strength.toFixed(2) : '—'}</td>
                 <td className="py-2.5 px-3 text-orange-100/60 max-w-[250px] truncate">{item.detail}</td>
               </tr>
             ))}
@@ -207,14 +207,12 @@ const WdagGraph = ({ wdagContribution }) => {
           <div className="flex flex-wrap items-center gap-2">
             {propagation_edges.map((edge, i) => (
               <Fragment key={i}>
-                {i === 0 && (
-                  <span className="text-xs text-white font-mono px-2 py-1 rounded bg-orange-500/10 border border-orange-500/20">
-                    {edge.source.replace(/_/g, ' ')}
-                  </span>
-                )}
+                <span className="text-xs text-white font-mono px-2 py-1 rounded bg-orange-500/10 border border-orange-500/20">
+                  {edge.source.replace(/_/g, ' ')}
+                </span>
                 <ArrowRight size={14} className="text-orange-500/60" />
                 <span className="text-xs text-white font-mono px-2 py-1 rounded bg-orange-500/10 border border-orange-500/20">
-                  {edge.target.replace(/_/g, ' ')}
+                  {edge.target.replace(/_/g, ' ')}{Number.isFinite(edge.weight) && ` (${edge.weight})`}
                 </span>
               </Fragment>
             ))}
@@ -275,7 +273,7 @@ const RecommendedAction = ({ recommendedAction, governanceAction }) => {
     <GlassCard title="Recommended Action" icon={<Zap size={16} />}>
       <div className="flex items-center gap-3 mb-4">
         <span className="text-[10px] font-black px-3 py-1 rounded-md border uppercase tracking-widest bg-orange-500/15 border-orange-500/40 text-orange-300">
-          {(recommendedAction || '').replace(/_/g, ' ')}
+          {recommendedAction?.replaceAll('_', ' ') ?? 'Unavailable'}
         </span>
         {actionPlan?.urgency && (
           <span className={`text-[10px] font-black px-3 py-1 rounded-md border uppercase tracking-widest ${
@@ -286,6 +284,7 @@ const RecommendedAction = ({ recommendedAction, governanceAction }) => {
         )}
       </div>
 
+      <p className="mb-3 text-xs text-orange-100/60">Review these recommendations with the responsible operator.</p>
       {actionPlan && (
         <div className="space-y-3">
           {actionPlan.owner_hint && (
@@ -324,39 +323,54 @@ const RecommendedAction = ({ recommendedAction, governanceAction }) => {
   );
 };
 
+const SecondaryFindings = ({ record }) => {
+  const findings = record.decision_json?.findings ?? record.report_json?.decision?.findings;
+  if (!Array.isArray(findings) || !findings.length) return null;
+  return (
+    <GlassCard title="Secondary findings" icon={<Activity size={16} />}>
+      <ol className="list-decimal pl-5 space-y-3">
+        {findings.map((finding, index) => (
+          <li key={`${finding.diagnosis}-${index}`}>
+            <p className="text-sm text-white">{finding.diagnosis?.replaceAll('_', ' ')}</p>
+            <p className="text-xs text-orange-100/60">Rule support (uncalibrated) {Number.isFinite(finding.confidence) ? `${(finding.confidence * 100).toFixed(0)}%` : 'N/A'}</p>
+            {finding.evidence?.map((item, i) => <p key={i} className="text-xs text-orange-100/60">{item.signal} · {item.status} · {item.detail}</p>)}
+          </li>
+        ))}
+      </ol>
+    </GlassCard>
+  );
+};
+
 const ReportHistoryRow = ({ record }) => {
   const [expanded, setExpanded] = useState(false);
-  const healthCfg = HEALTH_CONFIG[record.governance_health] || HEALTH_CONFIG.HEALTHY;
+  const healthCfg = HEALTH_CONFIG[record.governance_health] || HEALTH_CONFIG.INCOMPLETE;
 
   return (
     <>
-      <tr
-        className="border-b border-orange-500/10 hover:bg-orange-500/5 transition-colors cursor-pointer"
-        onClick={() => setExpanded(prev => !prev)}
-      >
+      <tr className="border-b border-orange-500/10 hover:bg-orange-500/5 transition-colors" data-batch-id={record.batch_id}>
         <td className="py-2.5 px-3 text-orange-100/70">
-          <div className="flex items-center gap-2">
+          <button type="button" aria-expanded={expanded} onClick={() => setExpanded(prev => !prev)} className="flex items-center gap-2">
             {expanded ? <ChevronDown size={12} className="text-orange-500" /> : <ChevronRight size={12} className="text-orange-500/50" />}
-            {new Date(record.time).toLocaleString()}
-          </div>
+            {formatObservationTime(record.time)}
+          </button>
         </td>
         <td className="py-2.5 px-3 text-white font-mono text-[10px]">{record.batch_id}</td>
         <td className="py-2.5 px-3 text-white text-xs">{(record.diagnosis || '').replace(/_/g, ' ')}</td>
         <td className="py-2.5 px-3">
           <span className={`text-[9px] font-black px-2 py-0.5 rounded border uppercase tracking-widest ${
-            record.severity === 'CRITICAL' ? STATUS_COLORS.CRITICAL : record.severity === 'HIGH' ? STATUS_COLORS.WARNING : STATUS_COLORS.NORMAL
+            record.severity === 'CRITICAL' ? STATUS_COLORS.CRITICAL : record.severity === 'HIGH' || record.severity === 'MEDIUM' ? STATUS_COLORS.WARNING : STATUS_COLORS.UNKNOWN
           }`}>
             {record.severity}
           </span>
         </td>
         <td className="py-2.5 px-3">
           <span className={`text-[9px] font-black px-2 py-0.5 rounded border uppercase tracking-widest ${healthCfg.bg} ${healthCfg.border} ${healthCfg.text}`}>
-            {record.governance_health}
+            {record.governance_health ?? 'Unavailable'}
           </span>
         </td>
       </tr>
       <AnimatePresence>
-        {expanded && record.report_json && (
+        {expanded && (
           <tr>
             <td colSpan={5} className="p-0">
               <Motion.div
@@ -367,13 +381,23 @@ const ReportHistoryRow = ({ record }) => {
                 className="overflow-hidden"
               >
                 <div className="px-6 py-4 bg-black/20 border-b border-orange-500/15 space-y-3">
-                  {record.report_json.executive_summary && (
+                  <p className="text-xs text-orange-100/60">
+                    {record.model_id} · {record.batch_id ?? 'Batch ID unavailable'} · {formatObservationTime(record.time)}
+                    {record.report_json?.report_id && ` · ${record.report_json.report_id}`}
+                  </p>
+                  {record.report_json ? <p className="text-xs text-orange-100/70">Historical decision</p>
+                    : <p className="text-xs text-orange-100/70">Full report unavailable for this decision.</p>}
+                  <DiagnosisSummary diagnosis={record.diagnosis} severity={record.severity} confidence={record.confidence} verdict={record.verdict} />
+                  <RecommendedAction recommendedAction={record.recommended_action} governanceAction={record.report_json?.recommended_governance_action} />
+                  <SecondaryFindings record={record} />
+                  <MetricEvidenceTable evidence={record.decision_json?.evidence} />
+                  {record.report_json?.executive_summary && (
                     <div>
                       <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Executive Summary</div>
                       <p className="text-xs text-orange-100/60 leading-relaxed">{record.report_json.executive_summary}</p>
                     </div>
                   )}
-                  {record.report_json.governance_impact && record.report_json.governance_impact.length > 0 && (
+                  {record.report_json?.governance_impact && record.report_json.governance_impact.length > 0 && (
                     <div>
                       <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Governance Impact</div>
                       <ul className="space-y-1">
@@ -385,7 +409,7 @@ const ReportHistoryRow = ({ record }) => {
                       </ul>
                     </div>
                   )}
-                  {record.report_json.metric_evidence && record.report_json.metric_evidence.length > 0 && (
+                  {record.report_json?.metric_evidence && record.report_json.metric_evidence.length > 0 && (
                     <div>
                       <div className="text-[10px] font-bold text-orange-200/50 uppercase tracking-wider mb-1">Metric Evidence</div>
                       <div className="flex flex-wrap gap-2">
@@ -408,29 +432,8 @@ const ReportHistoryRow = ({ record }) => {
 };
 
 const ReportHistory = ({ modelId }) => {
-  const [history, setHistory] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-
-  useEffect(() => {
-    if (!modelId) return;
-    setLoading(true);
-    setError(null);
-
-    fetch(`${API_BASE_URL}/api/governance/history?model_id=${encodeURIComponent(modelId)}&limit=20`)
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then(data => {
-        setHistory(Array.isArray(data) ? data : []);
-        setLoading(false);
-      })
-      .catch(err => {
-        setError(err.message);
-        setLoading(false);
-      });
-  }, [modelId]);
+  const { data, loading, error } = useDashboardApi(`/api/governance/history?model_id=${encodeURIComponent(modelId)}&limit=20`);
+  const history = Array.isArray(data) ? data.filter(record => record.model_id === modelId) : [];
 
   if (loading) {
     return (
@@ -465,7 +468,7 @@ const ReportHistory = ({ modelId }) => {
 
   return (
     <GlassCard title="Report History" icon={<Clock size={16} />}>
-      <p className="text-[10px] text-orange-200/40 mb-3">Click a row to expand the full report details.</p>
+      <p className="text-[10px] text-orange-200/40 mb-3">Select a decision time to expand its report.</p>
       <div className="overflow-x-auto">
         <table className="w-full text-xs">
           <thead>
@@ -478,8 +481,8 @@ const ReportHistory = ({ modelId }) => {
             </tr>
           </thead>
           <tbody>
-            {history.map((record, idx) => (
-              <ReportHistoryRow key={`${record.batch_id}-${idx}`} record={record} />
+            {history.map(record => (
+              <ReportHistoryRow key={`${record.batch_id ?? ""}-${record.time}`} record={record} />
             ))}
           </tbody>
         </table>
@@ -492,36 +495,10 @@ const ReportHistory = ({ modelId }) => {
 // MAIN GOVERNANCE PANEL
 // ══════════════════════════════════════════════
 
-export default function GovernancePanel({ modelId }) {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  const [isEmpty, setIsEmpty] = useState(false);
-
-  useEffect(() => {
-    setLoading(true);
-    setError(null);
-    setIsEmpty(false);
-
-    fetch(`${API_BASE_URL}/api/governance/latest?model_id=${encodeURIComponent(modelId)}`)
-      .then(res => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return res.json();
-      })
-      .then(result => {
-        if (result.data === null || result.status === 'no_data') {
-          setIsEmpty(true);
-          setData(null);
-        } else {
-          setData(result);
-        }
-        setLoading(false);
-      })
-      .catch(err => {
-        setError(err.message);
-        setLoading(false);
-      });
-  }, [modelId]);
+export default function GovernancePanel({ modelId, latest }) {
+  const { error, loading } = latest;
+  const data = latest.data?.model_id === modelId ? latest.data : null;
+  const isEmpty = !data || data.data === null;
 
   // ── Loading state ──
   if (loading) {
@@ -588,6 +565,9 @@ export default function GovernancePanel({ modelId }) {
       animate="show"
       className="space-y-6 p-8"
     >
+      {(data.metrics_json?.evidence_freshness === 'historical' || data.report_json?.evidence_freshness === 'historical') && (
+        <p className="text-sm text-orange-300">Telemetry timed out. The evidence below is from earlier measurements.</p>
+      )}
       {/* Health Banner */}
       <Motion.div variants={itemVariants}>
         <GovernanceHealth
@@ -615,6 +595,8 @@ export default function GovernancePanel({ modelId }) {
           />
         </Motion.div>
       </div>
+
+      <SecondaryFindings record={data} />
 
       {/* Evidence Table */}
       <Motion.div variants={itemVariants}>

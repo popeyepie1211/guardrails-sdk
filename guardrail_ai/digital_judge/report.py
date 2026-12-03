@@ -76,7 +76,7 @@ class GovernanceReportBuilder:
             "metric_evidence_by_category": self._group_metric_evidence(metric_evidence),
             "affected_components": affected_components,
             "wdag_contribution": wdag_contribution,
-            "governance_impact": self._governance_impact(decision_dict["diagnosis"]),
+            "governance_impact": self._governance_impact(decision_dict),
             "reasoning": decision_dict.get("reason", []),
             "recommended_governance_action": {
                 "primary_action": decision_dict["recommended_action"],
@@ -356,7 +356,11 @@ class GovernanceReportBuilder:
                                 if isinstance(node, dict) and node.get("heartbeat", {}).get("state") == "timed_out"] if isinstance(nodes, dict) else [],
         }
 
-    def _governance_impact(self, diagnosis: str):
+    def _governance_impact(self, decision: Dict[str, Any]):
+        diagnosis = decision["diagnosis"]
+        if diagnosis == "SYSTEM_INSTABILITY" and decision.get("recommended_action") == "HUMAN_GOVERNANCE_REVIEW":
+            return ["Review the unresolved direct-critical risk in the affected WDAG component."]
+
         impact_map = {
             "TELEMETRY_TIMEOUT": [
                 "Previously observed telemetry is overdue; current model activity is not established.",

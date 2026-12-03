@@ -68,6 +68,7 @@ def test_setup_migration_and_actual_optional_worker_persistence(isolated_dsn, mo
     assert all(isinstance(latest[name], float) for name in ('stability', 'security', 'transparency'))
     history = dbapi.get_vitals_history(model_id=batch['modelId'], limit=10, hours=24)
     assert history[0]['fairness'] is None and history[0]['metrics'] == latest['metrics']
+    assert history[0]['batch_id'] == batch['batchId']
     registry = next(row for row in dbapi.list_models() if row['model_id'] == batch['modelId'])
     assert registry['privacy'] is None and registry['metrics'] == latest['metrics']
     stats = dbapi.get_statistics(model_id=batch['modelId'], hours=24)

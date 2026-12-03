@@ -127,6 +127,12 @@ Await `flush()` to send queued telemetry and wait for batches already in flight.
 
 ## Architecture
 
+### Dashboard data
+
+Vitals, graphs and governance use persisted, model-specific observations. The selected model refreshes about every three seconds after successful requests, and the model list refreshes about every ten seconds. The drift chart shows raw PSI from versioned observations over the last 24 hours and leaves gaps for older measurement semantics. Registration alone has no persisted WDAG trace. The graph first becomes available after an evaluated batch, and newer governance records provide heartbeat transitions between batches.
+
+The dashboard marks measurements older than ten minutes as stale and uses worker-recorded transitions for telemetry timeouts. Inference latency is unavailable through the monitoring API. Model version is registration metadata and the APIs scope monitoring reads by model ID.
+
 ### Monitoring score compatibility
 
 The stability card is a bounded display index, `max(0, 1 - PSI)`, shown as a

@@ -138,6 +138,23 @@ class DigitalJudge:
                 domain=domain,
                 findings=[DiagnosisResult(Diagnosis.INSUFFICIENT_EVIDENCE, None, evidence)],
             )
+
+        direct_critical_only = False
+        if (diagnosis_result.diagnosis == Diagnosis.NORMAL
+                and governance_result.get("evidence_is_current") is not False
+                and source.get("evidence_freshness") != "historical"):
+            direct_evidence = [
+                EvidenceItem("wdag_status", "critical",
+                    f"{name} has an unresolved direct-critical WDAG status.", source="WDAG")
+                for name, node in nodes.items()
+                if isinstance(node, dict)
+                and str(node.get("status")).lower() == "critical"
+                and str(node.get("direct_status")).lower() == "critical"
+            ]
+            if direct_evidence:
+                direct_critical_only = True
+                diagnosis_result = DiagnosisResult(Diagnosis.SYSTEM_INSTABILITY, None, direct_evidence)
+
         if unavailable:
             diagnosis_result = DiagnosisResult(
                 diagnosis=diagnosis_result.diagnosis, confidence=diagnosis_result.confidence,
@@ -160,6 +177,7 @@ class DigitalJudge:
             severity=severity,
             domain=domain,
             reasons=reasons,
+            direct_critical_only=direct_critical_only,
         )
         verdict = self._generate_verdict(
             model_id=governance_result.get("model_id"),
@@ -377,6 +395,8 @@ class DigitalJudge:
         severity: Severity,
         domain: str,
         reasons: List[str],
+        *,
+        direct_critical_only: bool = False,
     ) -> Recommendation:
         owner_hint = {
             Diagnosis.SYSTEMIC_DATA_DRIFT: "Data Governance / ML Operations Team",
@@ -477,7 +497,9 @@ class DigitalJudge:
         primary, supporting = action_map[diagnosis]
         urgency = self._urgency_for(severity)
 
-        if domain in {"healthcare", "finance"} and primary != GovernanceAction.NO_ACTION:
+        if direct_critical_only:
+            primary, supporting = GovernanceAction.HUMAN_GOVERNANCE_REVIEW, []
+        elif domain in {"healthcare", "finance"} and primary != GovernanceAction.NO_ACTION:
             if GovernanceAction.HUMAN_GOVERNANCE_REVIEW not in supporting:
                 supporting.append(GovernanceAction.HUMAN_GOVERNANCE_REVIEW)
 
@@ -545,6 +567,8 @@ class DigitalJudge:
             diagnosis,
             "The monitoring output indicates a governance-relevant anomaly requiring review.",
         )
+        if diagnosis == Diagnosis.SYSTEM_INSTABILITY and recommendation.primary_action == GovernanceAction.HUMAN_GOVERNANCE_REVIEW:
+            explanation = " ".join(reasons)
 
         support = f"Rule-derived support is {confidence:.2f} (not a calibrated probability)." if confidence is not None else "Current assessment support is unavailable."
         return (
