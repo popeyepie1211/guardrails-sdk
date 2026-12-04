@@ -3,7 +3,11 @@
 import { access, open, readFile, stat } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
 import { Blob, constants as bufferConstants } from 'node:buffer';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { basename, extname, resolve } from 'node:path';
+import { Readable, pipeline } from 'node:stream';
+import { json } from 'node:stream/consumers';
 
 const configName = 'guardrail.config.json';
 const bytesPerMiB = 1024 * 1024;
@@ -87,6 +91,27 @@ function validationDetail(body, operatorToken) {
   return message.includes('gr_') || message.includes(operatorToken) ? '' : message.slice(0, 300);
 }
 
+function postRegistration(endpoint, multipart, contentLength, operatorToken, signal) {
+  const request = endpoint.protocol === 'https:' ? httpsRequest : httpRequest;
+  return new Promise((resolveResponse, reject) => {
+    // Use a dedicated connection and the same deadline for upload, headers and body.
+    const outbound = request(endpoint, {
+      method: 'POST',
+      agent: false,
+      signal,
+      headers: {
+        Authorization: `Bearer ${operatorToken}`,
+        'Content-Type': multipart.headers.get('content-type'),
+        'Content-Length': contentLength,
+      },
+    }, resolveResponse);
+    outbound.on('error', reject);
+    pipeline(Readable.fromWeb(multipart.body), outbound, (error) => {
+      if (error) reject(error);
+    });
+  });
+}
+
 async function register() {
   let config;
   try {
@@ -168,50 +193,61 @@ async function register() {
   }
   // Measure the native encoder's headers, boundaries and metadata using empty files.
   for (const [field, file] of files) form.append(field, new Blob(), basename(file.path));
-  const overhead = (await new Response(form).arrayBuffer()).byteLength;
+  const emptyMultipart = new Response(form);
+  const overhead = (await emptyMultipart.arrayBuffer()).byteLength;
   const fileBytes = files.reduce((total, [, file]) => total + file.size, 0);
+  const sizeError = inputError(`Multipart upload exceeds MAX_REGISTRATION_REQUEST_MB (${maxRequestMB} MiB including overhead). Use smaller files or match the operator's server limit.`);
   if (overhead + fileBytes > maxRequestMB * bytesPerMiB) {
-    throw inputError(`Multipart upload exceeds MAX_REGISTRATION_REQUEST_MB (${maxRequestMB} MiB including overhead). Use smaller files or match the operator's server limit.`);
+    throw sizeError;
   }
   for (const [field, file] of files) {
     form.set(field, await fileBlob(field, file), basename(file.path));
   }
+  const multipart = new Response(form);
+  // Older Node versions generate variable-length boundaries for each encoding.
+  const headerLengthDifference = multipart.headers.get('content-type').length - emptyMultipart.headers.get('content-type').length;
+  const contentLength = overhead + fileBytes + headerLengthDifference * ([...form.keys()].length + 1);
+  if (contentLength > maxRequestMB * bytesPerMiB) throw sizeError;
 
   const signal = AbortSignal.timeout(timeoutMs);
   const timeoutError = new Error('Registration timed out. It may have succeeded; check model status and reconcile with your operator before retrying.');
+  const connectionError = new Error('Could not reach the registration server. The request may have succeeded; check model status before retrying.');
   let response;
   try {
-    response = await fetch(endpoint, {
-      method: 'POST', body: form, redirect: 'error', signal,
-      headers: { Authorization: `Bearer ${operatorToken}` },
-    });
+    response = await postRegistration(endpoint, multipart, contentLength, operatorToken, signal);
   } catch {
     if (signal.aborted) throw timeoutError;
-    throw new Error('Could not reach the registration server. The request may have succeeded; check model status before retrying.');
+    throw connectionError;
   }
-  if (response.status === 409) throw new Error('Model ID already exists (HTTP 409). Choose a different model_id.');
-  if (response.status === 401 || response.status === 403) {
-    throw new Error(`Registration authorization failed (HTTP ${response.status}). Check GUARDRAIL_REGISTRATION_TOKEN with your operator.`);
-  }
-  if (response.status !== 201 && response.status !== 400 && response.status !== 422) {
-    throw new Error(`Registration failed (HTTP ${response.status}). Check the server logs; do not retry blindly.`);
-  }
-  let body;
   try {
-    body = await response.json();
-  } catch {
-    if (signal.aborted) throw timeoutError;
-    throw new Error(`Registration server returned an invalid response (HTTP ${response.status}).`);
-  }
-  if (response.status === 201) {
-    if (!body || typeof body.model_id !== 'string' || typeof body.api_key !== 'string' || !body.api_key) {
-      throw new Error('Registration server returned an incomplete success response. Check model status before retrying.');
+    const status = response.statusCode;
+    if ([301, 302, 303, 307, 308].includes(status)) throw connectionError;
+    if (status === 409) throw new Error('Model ID already exists (HTTP 409). Choose a different model_id.');
+    if (status === 401 || status === 403) {
+      throw new Error(`Registration authorization failed (HTTP ${status}). Check GUARDRAIL_REGISTRATION_TOKEN with your operator.`);
     }
-    process.stdout.write(`✓ Model registered successfully\n\nModel ID:\n  ${body.model_id}\n\nAPI Key:\n  ${body.api_key}\n\nThis key is shown only once. Store it in your application's secret environment or secret manager.\n`);
-    return;
+    if (status !== 201 && status !== 400 && status !== 422) {
+      throw new Error(`Registration failed (HTTP ${status}). Check the server logs; do not retry blindly.`);
+    }
+    let body;
+    try {
+      body = await json(response);
+    } catch {
+      if (signal.aborted) throw timeoutError;
+      throw new Error(`Registration server returned an invalid response (HTTP ${status}).`);
+    }
+    if (status === 201) {
+      if (!body || typeof body.model_id !== 'string' || typeof body.api_key !== 'string' || !body.api_key) {
+        throw new Error('Registration server returned an incomplete success response. Check model status before retrying.');
+      }
+      process.stdout.write(`✓ Model registered successfully\n\nModel ID:\n  ${body.model_id}\n\nAPI Key:\n  ${body.api_key}\n\nThis key is shown only once. Store it in your application's secret environment or secret manager.\n`);
+      return;
+    }
+    const detail = validationDetail(body, operatorToken);
+    throw new Error(`Registration rejected (HTTP ${status})${detail ? `: ${detail}` : '. Check your config and files.'}`);
+  } finally {
+    response.destroy();
   }
-  const detail = validationDetail(body, operatorToken);
-  throw new Error(`Registration rejected (HTTP ${response.status})${detail ? `: ${detail}` : '. Check your config and files.'}`);
 }
 
 const args = process.argv.slice(2);

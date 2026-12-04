@@ -59,7 +59,7 @@ async function mockServer(reply, fn) {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     request = { method: req.method, url: req.url, headers: req.headers, body: Buffer.concat(chunks).toString() };
-    const result = await reply(request);
+    const result = await reply(request, req.socket);
     if (!result) return;
     res.writeHead(result.status, { 'content-type': 'application/json', ...result.headers });
     if (result.stallBody) return res.write('{');
@@ -164,6 +164,7 @@ test('registration sends backend multipart fields and prints key once without wr
       assert.equal(request.method, 'POST');
       assert.equal(request.url, '/api/models/register');
       assert.match(request.headers['content-type'], /^multipart\/form-data; boundary=/);
+      assert.equal(Number(request.headers['content-length']), Buffer.byteLength(request.body));
       for (const field of [
         'model_id', 'model_name', 'domain', 'prediction_type', 'feature_columns',
         'numerical_features', 'categorical_features', 'quasi_identifier_columns',
@@ -323,6 +324,69 @@ test('registration allows a slow successful response within the configured deadl
       });
       assert.equal(result.code, 0, result.stderr);
       assert.equal(result.stdout.split(apiKey).length - 1, 1);
+    });
+  });
+});
+
+test('registration streams the encoded upload body without buffering it again', async () => {
+  const apiKey = `gr_${randomBytes(16).toString('hex')}`;
+  const artifact = 'x'.repeat(256 * 1024);
+  await mockServer(() => ({ status: 201, body: { model_id: 'test_model', api_key: apiKey } }), async (base, getRequest) => {
+    await project(async ({ dir, config, save }) => {
+      const probe = join(dir, 'reject-second-multipart-buffer.cjs');
+      await writeFile(probe, `
+        const original = Response.prototype.arrayBuffer;
+        let reads = 0;
+        Response.prototype.arrayBuffer = function () {
+          if (++reads > 1) process.exit(91);
+          return original.call(this);
+        };
+      `);
+      await writeFile(join(dir, 'model.joblib'), artifact);
+      config.apiBaseUrl = base;
+      await save();
+      const result = await runWithEnv(dir, ['register'], {
+        GUARDRAIL_REGISTRATION_TOKEN: operatorToken,
+      }, ['--require', probe]);
+      assert.equal(result.code, 0, result.stderr);
+      const request = getRequest();
+      assert.ok(request.body.includes(artifact));
+      assert.equal(Number(request.headers['content-length']), Buffer.byteLength(request.body));
+    });
+  });
+});
+
+test('registration uses the default five-minute deadline and releases the timed-out connection', async () => {
+  let attempts = 0;
+  let closed;
+  await mockServer((_request, socket) => {
+    attempts++;
+    closed = new Promise(resolveClose => socket.once('close', resolveClose));
+  }, async base => {
+    await project(async ({ dir, config, save }) => {
+      const probe = join(dir, 'shorten-default-deadline.cjs');
+      await writeFile(probe, `
+        const original = AbortSignal.timeout;
+        AbortSignal.timeout = (ms) => {
+          if (ms !== 300_000) process.exit(91);
+          return original(300);
+        };
+      `);
+      config.apiBaseUrl = base;
+      await save();
+      const result = await runWithEnv(dir, ['register'], {
+        GUARDRAIL_REGISTRATION_TOKEN: operatorToken,
+        GUARDRAIL_REGISTRATION_TIMEOUT_MS: undefined,
+      }, ['--require', probe]);
+      assert.equal(result.code, 1);
+      assert.equal(attempts, 1);
+      assert.match(result.stderr, /Registration timed out/);
+      assert.ok(!result.stderr.includes(operatorToken));
+      const timeout = AbortSignal.timeout(1000);
+      const deadline = new Promise((_, reject) => {
+        timeout.addEventListener('abort', () => reject(new Error('Timed-out socket remained open')), { once: true });
+      });
+      await Promise.race([closed, deadline]);
     });
   });
 });
