@@ -18,9 +18,5 @@ export function securityCardDisplay(vitals) {
   const linfStatus = measuredStatus(vitals?.metrics?.linf);
   const sub = ['Mean in-distribution rate', oodStatus ? `OOD ${oodStatus}` : 'OOD status unavailable'];
   if (linfStatus === 'warning' || linfStatus === 'critical') sub.push(`L∞ ${linfStatus}`);
-  const gradients = {
-    warning: 'linear-gradient(744deg,#f59e0b,#b45309 60%,#fbbf24)',
-    critical: 'linear-gradient(744deg,#ef4444,#b91c1c 60%,#f87171)',
-  };
-  return { value: formatVitalPercentage(vitals?.security), sub: sub.join(' · '), gradientColor: gradients[oodStatus] };
+  return { value: formatVitalPercentage(vitals?.security), sub: sub.join(' · '), tone: oodStatus ?? 'unavailable' };
 }

@@ -13,10 +13,13 @@ export function ConnectSdk({ model, registration, monitoring }) {
     ['Last evaluated telemetry', formatObservationTime(monitoring.time)],
   ];
   return (
-    <main className="mx-auto max-w-5xl p-8 text-slate-200">
-      <PurpleFeatureCard title="Connect SDK" description="Send predictions from your application to the model registered with Guardrails.">
+    <main className="console-page console-page--reading space-y-4">
+      <h1 className="console-page-title">Connect SDK</h1>
+      <PurpleFeatureCard title="Application setup" description="Send predictions from your application to the model registered with Guardrails.">
         <dl className="mb-6 grid gap-3 sm:grid-cols-2">
-          {details.map(([label, value]) => <div key={label}><dt className="text-sm text-orange-200/70">{label}</dt><dd className="break-words">{value || 'N/A'}</dd></div>)}
+          {details.map(([label, value]) => <div key={label} className="min-w-0 border-b border-console-line pb-2">
+            <dt className="text-xs text-console-muted">{label}</dt><dd className="break-words">{value || 'N/A'}</dd>
+          </div>)}
         </dl>
         <ol className="space-y-3 list-decimal pl-5 text-sm">
           <li>Install the package. For local release testing, run <code>npm install &lt;path-to-packed-tarball&gt;</code>. Once the release is published, use <code>npm install guardrails-sdk</code>.</li>
@@ -24,7 +27,7 @@ export function ConnectSdk({ model, registration, monitoring }) {
           <li>Save the one-time telemetry key in your application's secret store as <code>GUARDRAIL_API_KEY</code>. Set <code>GUARDRAIL_INGEST_URL</code> to your operator-provided ingestion URL ending in <code>/v1/ingest</code>, and match the registered feature names and units.</li>
           <li>Use your real prediction function. Send a representative batch and check the last evaluated telemetry time and Vitals after the worker processes it.</li>
         </ol>
-        <pre className="mt-4 overflow-x-auto rounded-xl bg-black/55 p-4 text-xs text-orange-100"><code>{sdkExample(model?.model_id, registration)}</code></pre>
+        <pre tabIndex={0} aria-label="SDK setup code" className="console-code mt-4 text-xs text-console-accent"><code>{sdkExample(model?.model_id, registration)}</code></pre>
       </PurpleFeatureCard>
     </main>
   );
@@ -42,14 +45,17 @@ const help = [
 
 export function Help() {
   return (
-    <main className="mx-auto max-w-5xl p-8 text-slate-200">
-      <PurpleFeatureCard title="Help" description="Operator guidance adapted from the Guardrails team handoff.">
-        {help.map(([title, description]) => (
-          <section key={title} className="mb-5">
-            <h2 className="mb-1 font-bold text-orange-200">{title}</h2>
-            <p className="text-sm leading-relaxed text-slate-200">{description}</p>
-          </section>
-        ))}
+    <main className="console-page console-page--reading space-y-4">
+      <h1 className="console-page-title">Help</h1>
+      <PurpleFeatureCard title="Operator guide" description="Operator guidance adapted from the Guardrails team handoff.">
+        <div className="console-rows">
+          {help.map(([title, description]) => (
+            <section key={title}>
+              <h3 className="mb-1 font-semibold text-console-accent">{title}</h3>
+              <p className="text-sm leading-relaxed">{description}</p>
+            </section>
+          ))}
+        </div>
       </PurpleFeatureCard>
     </main>
   );

@@ -23,7 +23,7 @@ test('Security uses OOD status even when the overall batch is critical', () => {
   } });
   assert.equal(card.value, '100.0%');
   assert.match(card.sub, /OOD normal/);
-  assert.equal(card.gradientColor, undefined);
+  assert.equal(card.tone, 'normal');
 });
 
 test('Security labels elevated L-infinity separately and highlights measured OOD risk', () => {
@@ -32,16 +32,16 @@ test('Security labels elevated L-infinity separately and highlights measured OOD
     linf: { status: 'critical', value: 4 },
   } };
   assert.match(securityCardDisplay(vitals).sub, /OOD normal · L∞ critical/);
-  assert.equal(securityCardDisplay(vitals).gradientColor, undefined);
+  assert.equal(securityCardDisplay(vitals).tone, 'normal');
   vitals.metrics.ood_score.status = 'warning';
-  assert.match(securityCardDisplay(vitals).gradientColor, /#f59e0b/);
+  assert.equal(securityCardDisplay(vitals).tone, 'warning');
   vitals.metrics.ood_score.status = 'critical';
-  assert.match(securityCardDisplay(vitals).gradientColor, /#ef4444/);
+  assert.equal(securityCardDisplay(vitals).tone, 'critical');
   vitals.metrics.ood_score.availability = 'INSUFFICIENT_EVIDENCE';
   vitals.security = null;
   const unavailable = securityCardDisplay(vitals);
   assert.equal(unavailable.value, 'N/A');
-  assert.equal(unavailable.gradientColor, undefined);
+  assert.equal(unavailable.tone, 'unavailable');
   assert.match(unavailable.sub, /OOD status unavailable · L∞ critical/);
 });
 
