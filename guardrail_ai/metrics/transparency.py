@@ -142,6 +142,42 @@ def _build_prediction_function(
     return _predict_internal
 
 
+def _encode_raw_categories(background, observations, predict_fn, categorical_columns):
+    """Mask one coordinate per raw feature and decode before fitted inference."""
+    combined = pd.concat([background, observations], ignore_index=True)
+    lookups = {}
+    for column in categorical_columns:
+        values = combined[column].to_numpy(dtype=object)
+        codes, categories = pd.factorize(values)
+        # Keep None distinct for pipelines explicitly fitted to impute it.
+        codes += 2
+        codes[np.fromiter((value is None for value in values), dtype=bool)] = 0
+        lookups[column] = np.r_[np.array([None, np.nan], dtype=object), categories]
+        combined[column] = codes
+
+    columns = combined.columns
+
+    def predict_encoded(encoded):
+        frame = pd.DataFrame(encoded, columns=columns)
+        for column, values in lookups.items():
+            frame[column] = values[frame[column].to_numpy(dtype=int)]
+        return predict_fn(frame)
+
+    matrix = combined.to_numpy(dtype=float)
+    return matrix[:len(background)], matrix[len(background):], predict_encoded
+
+
+def _raw_feature_masker(background):
+    from shap.maskers import Independent
+
+    class RawFeatureMasker(Independent):
+        def invariants(self, sample):
+            # Nearby numeric inputs can take different paths in the fitted model.
+            return (self.data == sample) | (np.isnan(self.data) & np.isnan(sample))
+
+    return RawFeatureMasker(background)
+
+
 def _get_model_bundle(model_id: str, metadata: Dict[str, Any], feature_cols: List[str], *, bundle_cache=None) -> Dict[str, Any]:
     import shap
     from sklearn.pipeline import Pipeline as SklearnPipeline
@@ -190,16 +226,16 @@ def _get_model_bundle(model_id: str, metadata: Dict[str, Any], feature_cols: Lis
 
     background_df = _load_background_frame(feature_cols, metadata)
     background_array = background_df.values
-    transformed_background = (
-        preprocessor.transform(background_df) if preprocessor is not None else background_array
-    )
-
     predict_fn = _build_prediction_function(model, preprocessor, feature_cols)
-
-    if explainer_type == "tree":
-        explainer = shap.TreeExplainer(model, data=transformed_background)
-    elif explainer_type == "linear":
-        explainer = shap.LinearExplainer(model, transformed_background)
+    if explainer_type in {"tree", "linear"}:
+        transformed_background = preprocessor.transform(background_df) if preprocessor is not None else background_array
+        if explainer_type == "tree":
+            explainer = shap.TreeExplainer(model, data=transformed_background)
+        else:
+            explainer = shap.LinearExplainer(model, transformed_background)
+    elif len(background_df.select_dtypes(exclude="number").columns):
+        # Build the mixed-input explainer per batch to handle unseen categories.
+        explainer = None
     elif explainer_type == "kernel":
         explainer = shap.KernelExplainer(predict_fn, background_array)
     else:
@@ -210,6 +246,7 @@ def _get_model_bundle(model_id: str, metadata: Dict[str, Any], feature_cols: Lis
         "model": model,
         "preprocessor": preprocessor,
         "predict_fn": predict_fn,
+        "background_frame": background_df,
         "explainer": explainer,
         "feature_cols": feature_cols,
         "model_version": str(metadata.get("model_version", "latest")),
@@ -247,22 +284,31 @@ def compute_shap_for_batch(
         X_df = _prepare_feature_frame(df, metadata)
         bundle = _get_model_bundle(model_id, metadata, feature_cols, bundle_cache=bundle_cache)
         explainer = bundle["explainer"]
-        predict_fn = bundle["predict_fn"]
         explainer_type = bundle["explainer_type"]
 
-        if explainer_type == "tree" and bundle.get("preprocessor") is not None:
-            X_eval = bundle["preprocessor"].transform(X_df)
-            raw_shap = explainer.shap_values(X_eval)
-        elif explainer_type == "tree":
-            raw_shap = explainer.shap_values(X_df.values)
-        elif explainer_type == "linear":
+        if explainer_type in {"tree", "linear"}:
             X_eval = bundle["preprocessor"].transform(X_df) if bundle.get("preprocessor") is not None else X_df.values
             raw_shap = explainer.shap_values(X_eval)
-        elif explainer_type == "kernel":
-            raw_shap = explainer.shap_values(X_df.values)
         else:
-            raw_shap = explainer(X_df.values)
-            raw_shap = raw_shap.values if hasattr(raw_shap, "values") else raw_shap
+            background = bundle["background_frame"]
+            categorical = background.select_dtypes(exclude="number").columns.union(
+                X_df.select_dtypes(exclude="number").columns, sort=False
+            )
+            samples = X_df.to_numpy()
+            if len(categorical):
+                import shap
+
+                encoded_background, samples, predict = _encode_raw_categories(
+                    background, X_df, bundle["predict_fn"], categorical
+                )
+                if explainer_type == "kernel":
+                    explainer = shap.KernelExplainer(predict, encoded_background)
+                else:
+                    explainer = shap.Explainer(predict, _raw_feature_masker(encoded_background))
+            if explainer_type == "kernel":
+                raw_shap = explainer.shap_values(samples)
+            else:
+                raw_shap = explainer(samples).values
 
         if isinstance(raw_shap, list):
             shap_values = np.mean([np.abs(np.asarray(v)) for v in raw_shap], axis=0)

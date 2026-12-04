@@ -2,34 +2,38 @@ import numpy as np
 
 
 class PSI:
-    """
-    Production-grade Population Stability Index (PSI)
-    """
+    """Population Stability Index with separate out-of-range bins."""
+
+    SEMANTICS = "psi_reference_histogram_tails_v2"
+
+    @staticmethod
+    def _proportions(values: np.ndarray, edges: np.ndarray) -> np.ndarray:
+        interior, _ = np.histogram(values, bins=edges)
+        # NumPy includes the right edge in the final reference bin.
+        counts = np.r_[np.count_nonzero(values < edges[0]), interior, np.count_nonzero(values > edges[-1])]
+        proportions = counts / values.size
+        smoothed = np.where(proportions == 0, 1e-6, proportions)
+        return smoothed / smoothed.sum()
 
     @staticmethod
     def compute_psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10) -> float:
-    
+        expected = np.asarray(expected, dtype=float)
+        actual = np.asarray(actual, dtype=float)
+        if any(values.ndim != 1 or not values.size or not np.isfinite(values).all()
+               for values in (expected, actual)):
+            raise ValueError("PSI requires nonempty, finite one-dimensional observations")
+        if not isinstance(bins, (int, np.integer)) or bins < 1:
+            raise ValueError("PSI requires at least one histogram bin")
 
-        expected = np.asarray(expected)
-        actual = np.asarray(actual)
-
-    # Create bins from expected distribution
-        bin_edges = np.histogram_bin_edges(expected, bins=bins)
-
-    # Histogram counts
-        expected_counts, _ = np.histogram(expected, bins=bin_edges)
-        actual_counts, _ = np.histogram(actual, bins=bin_edges)
-
-    # Convert to proportions
-        expected_perc = expected_counts / len(expected)
-        actual_perc = actual_counts / len(actual)
-
-    # Avoid division by zero
-        epsilon = 1e-6
-        expected_perc = np.where(expected_perc == 0, epsilon, expected_perc)
-        actual_perc = np.where(actual_perc == 0, epsilon, actual_perc)
-
-    # PSI formula
-        psi = np.sum((actual_perc - expected_perc) * np.log(actual_perc / expected_perc))
-
-        return float(psi)
+        low, high = expected.min(), expected.max()
+        if low == high:
+            # A constant reference has one interior bin containing just that value.
+            edges = np.array([low, high])
+        else:
+            # Interpolate without subtracting opposite-sign extreme values.
+            weights = np.linspace(0, 1, bins + 1)
+            edges = low * (1 - weights) + high * weights
+            edges = np.maximum.accumulate(np.clip(edges, low, high))
+        reference = PSI._proportions(expected, edges)
+        observed = PSI._proportions(actual, edges)
+        return float(np.sum((observed - reference) * np.log(observed / reference)))

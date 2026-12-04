@@ -200,9 +200,9 @@ class VitalsEngine:
                 continue
 
             baseline_metric = self.baseline["baseline_summary"][metric_name]
+            expected_semantics = {"psi": PSI.SEMANTICS, "shap_importance": SHAPExplainability.SEMANTICS}.get(metric_name)
             if (baseline_metric.get("status") == "unavailable"
-                    or (metric_name == "shap_importance"
-                        and baseline_metric.get("semantics") != SHAPExplainability.SEMANTICS)):
+                    or (expected_semantics and baseline_metric.get("semantics") != expected_semantics)):
                 evaluated[metric_name] = {
                     "value": float(value),
                     "status": "no_baseline",
@@ -231,6 +231,8 @@ class VitalsEngine:
         )
 
             result["availability"] = "AVAILABLE"
+            if metric_name == "psi":
+                result["semantics"] = PSI.SEMANTICS
             evaluated[metric_name] = result
 
             if result["status"] == "critical":
@@ -246,32 +248,7 @@ class VitalsEngine:
         "metrics": evaluated,
         "overall_status": overall_status,
     }
-    def compute_psi(expected: np.ndarray, actual: np.ndarray, bins: int = 10) -> float:
-    
-
-        expected = np.asarray(expected)
-        actual = np.asarray(actual)
-
-    # Create bins from expected distribution
-        bin_edges = np.histogram_bin_edges(expected, bins=bins)
-
-    # Histogram counts
-        expected_counts, _ = np.histogram(expected, bins=bin_edges)
-        actual_counts, _ = np.histogram(actual, bins=bin_edges)
-
-    # Convert to proportions
-        expected_perc = expected_counts / len(expected)
-        actual_perc = actual_counts / len(actual)
-
-    # Avoid division by zero
-        epsilon = 1e-6
-        expected_perc = np.where(expected_perc == 0, epsilon, expected_perc)
-        actual_perc = np.where(actual_perc == 0, epsilon, actual_perc)
-
-    # PSI formula
-        psi = np.sum((actual_perc - expected_perc) * np.log(actual_perc / expected_perc))
-
-        return float(psi)
+    compute_psi = staticmethod(PSI.compute_psi)
     
     
     def _compute_metrics(self, df: pd.DataFrame) -> Dict[str, float]:

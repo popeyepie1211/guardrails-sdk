@@ -118,8 +118,10 @@ export default function ExecutiveDashboard({ model, registration, latest, govern
 
       {latest.error && <p role="alert" className="text-console-critical">Vitals refresh failed ({latest.error}).</p>}
       {monitoring.historical && <p className="text-console-muted">The measurements below are historical.</p>}
-      {metrics?.time && metrics.metrics?.measurement_semantics !== 'vitals_v2' &&
+      {metrics?.time && !['vitals_v2', 'vitals_v3'].includes(metrics.metrics?.measurement_semantics) &&
         <p className="text-console-muted">Saved vital scores use an unverified measurement version.</p>}
+      {metrics?.time && metrics.metrics?.measurement_semantics === 'vitals_v2' &&
+        <p className="text-console-muted">Saved stability uses earlier PSI semantics.</p>}
       {metrics?.metrics?.evaluation_complete === false && <p className="text-console-muted">Some vitals have unavailable evidence.</p>}
 
       <section className="console-vitals" aria-label="Five Vitals">

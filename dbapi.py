@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse
 from guardrail_ai.core.database import connect_database
 from guardrail_ai.core.validator import Validator
 from guardrail_ai.core.vitals_engine import VitalsEngine
+from guardrail_ai.metrics.stability import PSI
 from guardrail_ai.metrics.transparency import compute_shap_for_batch, _get_model_bundle, SHAPExplainability
 import pandas as pd
 from dotenv import load_dotenv
@@ -678,6 +679,8 @@ def validate_registration_readiness(df, baseline, metadata):
             raise ValueError('Required baseline evidence unavailable')
     if baseline['baseline_summary']['shap_importance'].get('semantics') != SHAPExplainability.SEMANTICS:
         raise ValueError('Incompatible SHAP baseline semantics')
+    if baseline['baseline_summary']['psi'].get('semantics') != PSI.SEMANTICS:
+        raise ValueError('Incompatible PSI baseline semantics')
     for name in metadata['numerical_features']:
         reference = np.asarray(baseline['distributions']['numerical'][name], dtype=float)
         if reference.size == 0 or not np.isfinite(reference).all():
@@ -690,7 +693,7 @@ def validate_registration_readiness(df, baseline, metadata):
     if bundle['preprocessor'] is None and hasattr(bundle['model'], 'feature_names_in_'):
         if list(bundle['model'].feature_names_in_) != metadata['feature_columns']:
             raise ValueError('Model feature order differs from configured feature_columns')
-    prediction = np.asarray(bundle['predict_fn'](representative[metadata['feature_columns']].values), dtype=float)
+    prediction = np.asarray(bundle['predict_fn'](representative[metadata['feature_columns']]), dtype=float)
     if prediction.shape != (len(representative),) or not np.isfinite(prediction).all():
         raise ValueError('Representative inference must produce one finite prediction per row')
     if metadata['prediction_type'] in {'binary', 'probability'} and ((prediction < 0) | (prediction > 1)).any():
@@ -998,7 +1001,8 @@ def get_model_status(model_id: str):
         cursor.execute(
             """
             SELECT
-                baseline -> 'distributions' -> 'numerical' AS numerical_dist
+                baseline -> 'distributions' -> 'numerical' AS numerical_dist,
+                baseline -> 'baseline_summary' -> 'psi' ->> 'semantics' AS psi_semantics
             FROM model_baselines
             WHERE model_id = %s;
             """,
@@ -1025,7 +1029,7 @@ def get_model_status(model_id: str):
         return {
             "model_id": record["model_id"],
             "registered": True,
-            "baseline_ready": True,
+            "baseline_ready": bool(dist_row and dist_row["psi_semantics"] == PSI.SEMANTICS and distributions_available),
             "model_name": record.get("model_name"),
             "domain": record.get("domain"),
             "version": record.get("version"),

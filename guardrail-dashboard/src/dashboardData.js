@@ -58,7 +58,7 @@ export function vitalsHistory(rows, modelId) {
     if (row.model_id !== modelId || !Number.isFinite(time)) continue;
     const id = row.batch_id ?? row.time;
     const rawPsi = row.metrics?.psi?.value;
-    const compatible = row.metrics?.measurement_semantics === 'vitals_v2';
+    const compatible = row.metrics?.psi?.semantics === 'psi_reference_histogram_tails_v2';
     observations.set(id, { id, time, compatible, psi: compatible && Number.isFinite(rawPsi) ? rawPsi : null });
   }
   return [...observations.values()].sort((a, b) => a.time - b.time);

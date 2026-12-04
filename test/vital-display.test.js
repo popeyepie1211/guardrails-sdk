@@ -80,14 +80,19 @@ test('real card preserves genuine zero and numeric percentage', () => {
 const { formatObservationTime, graphElements, graphSnapshot, monitoringState, vitalsHistory, sdkExample } = renderedModule.exports;
 
 test('PSI history uses persisted batch identity and time and preserves zero and legacy gaps', () => {
-  const row = (batch_id, time, value, measurement_semantics = 'vitals_v2') =>
-    ({ batch_id, model_id: 'a', time, stability: 1, metrics: { psi: { value }, measurement_semantics } });
+  const row = (batch_id, time, value, measurement_semantics = 'vitals_v3') =>
+    ({ batch_id, model_id: 'a', time, stability: 1, metrics: {
+      psi: { value, semantics: measurement_semantics === 'vitals_v3' ? 'psi_reference_histogram_tails_v2' : undefined },
+      measurement_semantics,
+    } });
   const early = row('first', '2026-12-03T08:00:00Z', 0);
   const late = row('last', '2026-12-03T08:37:00Z', 2);
   const legacy = row(null, '2026-12-03T08:07:00Z', 1, 'legacy');
+  const earlierPsi = row('previous-psi', '2026-12-03T08:18:00Z', 0.5, 'vitals_v2');
   const other = { ...early, model_id: 'b' };
-  assert.deepEqual(vitalsHistory([late, early, other, legacy, early], 'a').map(({ id, time, psi }) => [id, time, psi]), [
-    ['first', Date.parse(early.time), 0], [legacy.time, Date.parse(legacy.time), null], ['last', Date.parse(late.time), 2],
+  assert.deepEqual(vitalsHistory([late, early, other, legacy, earlierPsi, early], 'a').map(({ id, time, psi }) => [id, time, psi]), [
+    ['first', Date.parse(early.time), 0], [legacy.time, Date.parse(legacy.time), null],
+    ['previous-psi', Date.parse(earlierPsi.time), null], ['last', Date.parse(late.time), 2],
   ]);
   assert.deepEqual(vitalsHistory([], 'a'), []);
   assert.equal(formatObservationTime(Date.parse(early.time)), new Date(early.time).toLocaleString());

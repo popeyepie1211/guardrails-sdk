@@ -1,19 +1,19 @@
-colorama==0.4.6
-iniconfig==2.3.0
-numpy==2.4.2
-packaging==26.0
-pandas==3.0.1
-pluggy==1.6.0
-Pygments==2.19.2
-pytest==9.0.2
-python-dateutil==2.9.0.post0
-six==1.17.0
-tzdata==2025.3
-fastapi==0.104.1
+# Runtime tested with Python 3.12 and the original evaluation artifacts.
+numpy==2.2.6
+scipy==1.15.3
+pandas==2.3.3
+scikit-learn==1.6.1
+joblib==1.5.3
+shap==0.51.0
+fastapi==0.165.1
+starlette==1.8.0
+python-multipart==0.0.34
 uvicorn==0.24.0
 psycopg[binary]==3.2.13
 redis==5.0.1
-python-dotenv==1.0.0
-shap>=0.45.0
-scikit-learn==1.7.2
-requests>=2.31.0
+python-dotenv==1.2.2
+
+# Test and standalone HTTP verification tools.
+pytest==9.0.3
+httpx==0.29.0
+requests==2.34.2

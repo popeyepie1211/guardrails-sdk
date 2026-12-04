@@ -3,6 +3,7 @@
 from copy import deepcopy
 import importlib
 import json
+import sys
 
 import joblib
 import numpy as np
@@ -10,7 +11,7 @@ import pandas as pd
 import pytest
 from sklearn.linear_model import LinearRegression
 
-from baseline_initializer import build_metadata, compute_baseline
+from baseline_initializer import build_metadata, compute_baseline, main as initialize_baseline
 from guardrail_ai.core.threshold import ThresholdEvaluator
 from guardrail_ai.core.exceptions import GuardrailException
 from guardrail_ai.core.vitals_engine import VitalsEngine
@@ -18,6 +19,7 @@ from guardrail_ai.digital_judge import GovernanceReportBuilder
 from guardrail_ai.metrics.fairness import StatisticalParity
 from guardrail_ai.metrics.privacy import PrivacyScore
 from guardrail_ai.metrics.security import Security
+from guardrail_ai.metrics.stability import PSI
 from guardrail_ai.metrics.transparency import SHAPExplainability
 
 
@@ -279,7 +281,8 @@ def test_valid_worker_preserves_raw_evidence_and_persistence_contract(monitoring
     assert record[5] == metrics['privacy_score']['value']
     assert record[6] == metrics['shap_importance']['value']
     assert metrics['shap_status']['available'] is True
-    assert metrics['measurement_semantics'] == 'vitals_v2'
+    assert metrics['measurement_semantics'] == 'vitals_v3'
+    assert metrics['psi']['semantics'] == PSI.SEMANTICS
     assert record[11] == len(batch['payload'])
     assert any('INSERT INTO governance_decisions' in query for query, _ in database.writes)
     assert json.loads(record[8])['Data_Stream']['metrics']
@@ -310,7 +313,7 @@ def test_baseline_identical_batch_is_normal_and_abnormal_inputs_change_security(
     assert json.loads(abnormal[9])['linf']['value'] > json.loads(normal[9])['linf']['value']
 
 
-@pytest.mark.parametrize('failure', ['numeric', 'missing_feature', 'nonfinite', 'empty', 'no_reference', 'partial_reference', 'no_shap', 'legacy_shap_baseline', 'metric_exception', 'unbounded_predictions'])
+@pytest.mark.parametrize('failure', ['numeric', 'missing_feature', 'nonfinite', 'empty', 'no_reference', 'partial_reference', 'no_shap', 'legacy_shap_baseline', 'legacy_psi_baseline', 'metric_exception', 'unbounded_predictions'])
 def test_failed_or_incomplete_batches_never_write_fake_vitals(monitoring, failure):
     worker, _, metadata, baseline, batch = monitoring
     if failure == 'numeric':
@@ -329,6 +332,8 @@ def test_failed_or_incomplete_batches_never_write_fake_vitals(monitoring, failur
         baseline['distributions']['numerical'].pop('x')
     elif failure == 'no_shap':
         metadata['model_artifact_path'] = 'missing.pkl'
+    elif failure == 'legacy_psi_baseline':
+        baseline['baseline_summary']['psi'].pop('semantics')
     elif failure == 'metric_exception':
         metadata['quasi_identifier_columns'] = ['q']
         for event in batch['payload']:
@@ -363,7 +368,6 @@ def test_stability_display_saturates_without_changing_raw_psi(tmp_path, monkeypa
 
 
 def test_large_measured_psi_does_not_produce_negative_card(tmp_path, monkeypatch):
-    from guardrail_ai.metrics.stability import PSI
     monkeypatch.chdir(tmp_path)
     worker = importlib.import_module('worker_auditor')
     measured = PSI.compute_psi(np.tile([0., 1.], 50), np.full(100, 100.))
@@ -371,6 +375,17 @@ def test_large_measured_psi_does_not_produce_negative_card(tmp_path, monkeypatch
     metrics = evaluated_metrics(psi=measured)
     assert worker._vital_values(metrics)[1] == 0
     assert metrics['psi']['value'] == measured
+
+
+def test_psi_baseline_matches_runtime_reference_windows(monitoring):
+    _, frame, metadata, baseline, _ = monitoring
+    engine = VitalsEngine(baseline, metadata)
+    scores = [engine.compute_batch(frame.iloc[start:start + 20])['metrics']['psi']['value']
+              for start in range(0, len(frame), 20)]
+    summary = baseline['baseline_summary']['psi']
+    assert summary['semantics'] == PSI.SEMANTICS
+    assert summary['mean'] == pytest.approx(np.mean(scores))
+    assert summary['std'] == pytest.approx(np.std(scores))
 
 
 @pytest.mark.parametrize('prediction_type', ['probability', 'regression'])
@@ -412,3 +427,27 @@ def test_absent_privacy_configuration_preserves_independent_worker_evidence(moni
     record = next(record for query, record in database.writes if 'INSERT INTO model_vitals' in query)
     assert record[5] is None and database.commits == 1
     assert json.loads(record[9])['privacy_score']['availability'] == 'NOT_APPLICABLE'
+
+
+def test_offline_baseline_accepts_explicit_empty_optional_columns(monitoring, tmp_path, monkeypatch):
+    _, frame, metadata, _, _ = monitoring
+    historical = tmp_path / 'historical.csv'
+    frame.to_csv(historical, index=False)
+    output = tmp_path / 'offline'
+    monkeypatch.setattr(sys, 'argv', [
+        'baseline_initializer.py', '--model_id', 'offline', '--data', str(historical),
+        '--feature_columns', 'x,z', '--numerical_features', 'x,z',
+        '--categorical_features', '', '--quasi_identifier_columns', '',
+        '--model_artifact_path', metadata['model_artifact_path'],
+        '--shap_background_path', metadata['shap_background_path'],
+        '--skip_db_upsert', '--output_dir', str(output),
+    ])
+
+    initialize_baseline()
+
+    baseline = json.loads((output / 'offline.json').read_text(encoding='utf-8'))
+    saved_metadata = json.loads((output / 'offline_metadata.json').read_text(encoding='utf-8'))
+    assert saved_metadata['categorical_features'] == []
+    assert saved_metadata['quasi_identifier_columns'] == []
+    assert baseline['baseline_summary']['privacy_score']['availability'] == 'NOT_APPLICABLE'
+    assert baseline['baseline_summary']['shap_importance']['semantics'] == SHAPExplainability.SEMANTICS

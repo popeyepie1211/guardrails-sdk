@@ -136,6 +136,7 @@ def compute_baseline(
             reason = reasons.get(name, "Insufficient historical samples")
             summary[name] = {"mean": None, "std": None, "status": "unavailable", "reason": reason}
             logger.warning("Historical %s baseline unavailable: %s", name, reason)
+    summary["psi"]["semantics"] = PSI.SEMANTICS
     summary["shap_importance"]["semantics"] = SHAPExplainability.SEMANTICS
     if not fairness_applicable:
         summary["statistical_parity"] = {"mean": None, "std": None, "status": "unavailable",
@@ -295,7 +296,7 @@ def main():
     parser.add_argument(
         "--categorical_features",
         default="gender",
-        help="Comma-separated list of categorical feature names"
+        help="Comma-separated categorical feature names; pass an empty string for none"
     )
     parser.add_argument(
         "--prediction_type",
@@ -316,7 +317,7 @@ def main():
     parser.add_argument(
         "--quasi_identifier_columns",
         default=None,
-        help="Comma-separated list of quasi-identifier columns for privacy scoring. Defaults to categorical_features if not provided."
+        help="Comma-separated quasi-identifier columns. Defaults to categorical_features when omitted; pass an empty string to disable privacy scoring."
     )
     parser.add_argument(
         "--output_dir",
@@ -376,10 +377,12 @@ def main():
     # Parse columns
     feature_columns = [c.strip() for c in args.feature_columns.split(",")]
     numerical_features = [c.strip() for c in args.numerical_features.split(",")]
-    categorical_features = [c.strip() for c in args.categorical_features.split(",")]
+    categorical_features = [c.strip() for c in args.categorical_features.split(",") if c.strip()]
     
     # Parse quasi-identifier columns (fall back to categorical_features inside build_metadata)
-    quasi_id_columns = [c.strip() for c in args.quasi_identifier_columns.split(",")] if args.quasi_identifier_columns else None
+    quasi_id_columns = None
+    if args.quasi_identifier_columns is not None:
+        quasi_id_columns = [c.strip() for c in args.quasi_identifier_columns.split(",") if c.strip()]
     
     # Parse protected columns — support new multi-column flag with deprecated single-column alias
     if args.protected_columns:

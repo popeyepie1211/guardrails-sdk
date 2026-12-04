@@ -1,10 +1,20 @@
 ## Installation
 
-Install the SDK from npm:
+Install a published SDK version from your configured npm registry. For a
+local release candidate, install the freshly built archive by its path.
 
 ```bash
 npm install guardrails-sdk
+npm install /path/to/guardrails-sdk-1.0.0.tgz
 ```
+
+The SDK package provides the telemetry client and registration CLI. Set up the
+monitoring services separately or obtain their URLs from your operator. See the
+[operator runbook](RUNBOOK.md) for clean installation and upgrade steps. The
+release verification runtime is Node.js 24, Python 3.12, PostgreSQL 15 with
+TimescaleDB, and Redis 7. For trusted scikit-learn 1.6.1 artifacts, use the
+compatible pinned scientific stack in `requirements.txt` and reverify native
+loading, prediction and SHAP whenever an artifact or runtime changes.
 
 ## Register a model
 
@@ -116,9 +126,9 @@ console.log(result);
 
 - `apiKey`: The one-time authentication key returned by registration. Load it from a secret environment or secret manager.
 - `modelId`: Unique identifier for your model.
-- `endpoint`: Ingestion endpoint for the same Guardrails deployment where you registered the model. The SDK default is `https://api.guardrail.ai/v1/ingest`.
-- `domain`: Model domain (e.g., `lending`, `fraud`, `recommendation`).
-- `predictionType`: Either `binary` or `multiclass`.
+- `endpoint`: Set the operator-provided ingestion URL for the same deployment where you registered the model. Use the explicit endpoint in the quick-start example for local development.
+- `domain`: Use the registered domain: `standard`, `finance`, or `healthcare`.
+- `predictionType`: Use the registered prediction contract, with outputs in the same representation as the historical reference.
 - `nodeName`: Name of the decision node being monitored.
 
 `onError(error, context)` receives SDK errors. Transport errors expose a safe message and, when available, `error.response.status`. Timeouts use `error.code === 'ETIMEDOUT'`. Transport classifications are `auth`, `validation`, and `network` (including server failures and timeouts). The batch ID stays the same across delivery retries.
@@ -132,6 +142,8 @@ Await `flush()` to send queued telemetry and wait for batches already in flight.
 Vitals, graphs and governance use persisted, model-specific observations. The selected model refreshes about every three seconds after successful requests, and the model list refreshes about every ten seconds. The drift chart shows raw PSI from versioned observations over the last 24 hours and leaves gaps for older measurement semantics. Registration alone has no persisted WDAG trace. The graph first becomes available after an evaluated batch, and newer governance records provide heartbeat transitions between batches.
 
 The dashboard marks measurements older than ten minutes as stale and uses worker-recorded transitions for telemetry timeouts. Inference latency is unavailable through the monitoring API. Model version is registration metadata and the APIs scope monitoring reads by model ID.
+The Figma-inspired dashboard includes Connect SDK instructions for the selected
+model and Help for interpreting measurements and evidence states.
 
 ### Monitoring score compatibility
 
@@ -140,6 +152,17 @@ percentage. It is not a probability or a calibrated health guarantee: PSI 0
 maps to 100%, and PSI 1 or greater saturates at 0%. Raw PSI remains unchanged
 in `metrics.psi.value` for thresholds, governance and dashboard trends. Legacy
 stored cards are not rewritten.
+Current PSI counts observations below and above the fitted reference bounds in
+separate bins. Recompute the reference before comparing new PSI values with a
+baseline. The dashboard leaves earlier PSI points out of current trend lines.
+
+Security displays `1 - OOD fraction` and uses the OOD threshold status. The
+worker also records L-infinity, the maximum standardized input deviation, as
+separate evidence. WDAG and the Digital Judge use broader batch evidence.
+Prediction Gini measures output inequality. It does not by itself measure
+accuracy or fairness. The privacy metric is one minus the fraction of records
+with unique quasi-identifier combinations. A lower score indicates greater
+potential exposure under that proxy.
 
 Fairness and privacy are optional measurements, not optional validation. Their
 cards can be null, with `availability` and `reason` in the corresponding JSON
@@ -166,6 +189,16 @@ Aggregate statistics exclude null values (SQL AVG behavior); use the accompanyin
 Corrected SHAP baselines must be recomputed from actual artifacts and historical
 evidence; old statistics must not simply be relabelled. Model-runtime versions
 and raw/preprocessed feature alignment must be verified before upgrading them.
+The worker computes SHAP from the trusted fitted artifacts and background.
+For mixed raw inputs, the model-agnostic explainer masks reversible category
+codes and decodes them before the fitted pipeline runs. Each attribution still
+corresponds to one raw input column.
+It normalizes the mean absolute attribution mass across the features, then
+computes Shannon entropy divided by the log of the feature count. The
+`feature_attribution_entropy_v1` score describes attribution spread. Zero
+attribution mass is unavailable and a single nonzero feature has spread 1
+by convention. Keep the explainer, feature representation, output and
+background consistent across reference windows and live batches.
 
 #### Governance state and activity checks
 
@@ -211,6 +244,12 @@ Rule-derived confidence/support is not a calibrated probability or prediction
 accuracy; insufficient current evidence has null support. Monitoring still cannot
 run while the sole worker is blocked in a long calculation or unavailable.
 The single-worker recovery and replay contract is described below.
+The Digital Judge reports `INSUFFICIENT_EVIDENCE` when relevant evidence is
+missing and it has no stronger diagnosis. `INCOMPLETE` marks incomplete
+evidence coverage. The primary finding takes precedence over ordered secondary
+findings. A current unresolved direct-critical node can trigger
+`SYSTEM_INSTABILITY` and human review when the Judge would otherwise return
+`NORMAL`. Recommendations inform an operator decision.
 
 #### Recoverable telemetry processing
 
@@ -302,15 +341,16 @@ delete history to force rollback. A stricter schema rollback needs a separately
 approved data-preserving plan. Baseline upgrades require secure backups and
 offline validation; do not rerun registration or rotate model keys.
 
-Guardrails uses a **managed SaaS backend model**:
+Guardrails uses separate client and monitoring services:
 
 - **SDK (npm package)**: Lightweight client that intercepts model predictions and sends telemetry.
-- **Ingestion Service**: Hosted centrally; receives prediction batches and queues processing.
+- **Ingestion Service**: Authenticates and queues prediction batches in Redis.
 - **Worker**: Computes SHAP explainability and vitals; persists to TimescaleDB.
 - **API**: Serves vitals and SHAP history via REST endpoints.
 - **Dashboard**: Visualizes model performance and explainability.
 
-You only need to install the SDK. Everything else runs on Guardrails' managed infrastructure.
+The operator supplies the registration API and ingestion endpoints, configures
+the backing services, and manages upgrades and backups.
    
 
 

@@ -910,7 +910,7 @@ def process_batch(
             raise ValueError("Batch evaluation produced no metric evidence")
         overall_status = results["status"]
         fairness, stability, security, privacy, transparency = _vital_values(metrics)
-        metrics["measurement_semantics"] = "vitals_v2"
+        metrics["measurement_semantics"] = "vitals_v3"
         metrics["evaluation_complete"] = fairness is not None and privacy is not None
 
         # Attach structured SHAP details for API/dashboard consumption.
