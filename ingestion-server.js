@@ -21,6 +21,7 @@ import { v4 as uuidv4 } from 'uuid';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.INGESTION_HOST || '127.0.0.1';
 const REDIS_URL = process.env.REDIS_URL || 'redis://localhost:6379';
 const VITALS_QUEUE = 'vitals_queue';
 const API_KEY_HASH_PREFIX = 'hmac-sha256$';
@@ -259,8 +260,8 @@ process.on('SIGINT', async () => {
 // ============================================
 // START SERVER
 // ============================================
-app.listen(PORT, () => {
-    console.log(`🚀 [Ingestion Server] Live at http://localhost:${PORT}`);
+app.listen(PORT, HOST, () => {
+    console.log(`🚀 [Ingestion Server] Listening on ${HOST} port ${PORT}`);
     console.log(`📡 POST /v1/ingest - SDK batch ingestion`);
     console.log(`💚 GET  /health - Health check`);
     console.log(`📊 GET  /stats - Queue statistics`);

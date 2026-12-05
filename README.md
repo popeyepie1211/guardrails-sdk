@@ -8,9 +8,11 @@ npm install guardrails-sdk
 npm install /path/to/guardrails-sdk-1.0.0.tgz
 ```
 
-The SDK package provides the telemetry client and registration CLI. Set up the
-monitoring services separately or obtain their URLs from your operator. See the
-[operator runbook](RUNBOOK.md) for clean installation and upgrade steps. The
+The SDK package provides the telemetry client and registration CLI. Run the
+monitoring services locally or obtain your self-hosted service URLs from your
+operator. Package availability on npm does not provide a hosted monitoring
+service. See the [operator runbook](https://github.com/popeyepie1211/guardrails-sdk/blob/main/RUNBOOK.md)
+for clean installation and upgrade steps. The
 release verification runtime is Node.js 24, Python 3.12, PostgreSQL 15 with
 TimescaleDB, and Redis 7. For trusted scikit-learn 1.6.1 artifacts, use the
 compatible pinned scientific stack in `requirements.txt` and reverify native
@@ -199,6 +201,10 @@ computes Shannon entropy divided by the log of the feature count. The
 attribution mass is unavailable and a single nonzero feature has spread 1
 by convention. Keep the explainer, feature representation, output and
 background consistent across reference windows and live batches.
+Permutation-based SHAP measurements can vary between independent calculations
+with identical fitted artifacts and reference inputs. Restoring an approved
+baseline preserves its reference statistics. Live measurements continue to
+use permutation sampling.
 
 #### Governance state and activity checks
 
@@ -351,6 +357,13 @@ Guardrails uses separate client and monitoring services:
 
 The operator supplies the registration API and ingestion endpoints, configures
 the backing services, and manages upgrades and backups.
+
+## License
+
+GuardRailsAI project code is released under the [ISC license](LICENSE).
+Bundled SDK dependencies retain their original licenses in
+[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). The dashboard's JetBrains
+Mono font retains its separate SIL Open Font License in the source checkout.
    
 
 

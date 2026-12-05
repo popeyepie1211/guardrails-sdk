@@ -6,6 +6,7 @@ authors = [{name="Qudsiya Siddique"}]
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi==0.165.1",
+    "opentelemetry-api==1.46.1",
     "starlette==1.8.0",
     "python-multipart==0.0.34",
     "uvicorn==0.24.0",

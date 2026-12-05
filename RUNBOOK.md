@@ -5,10 +5,12 @@ registration/read API, ingestion service, worker, and dashboard.
 
 ## Install and start
 
-Use Python 3.12 for the verified scikit-learn 1.6.1 artifact runtime and Node.js
+Use Python 3.12.10 for the verified scikit-learn 1.6.1 artifact runtime and Node.js
 24 for the verified build and services. Vite requires Node.js 20.19+ on 20.x or
 22.12+ on the newer release lines. Provision PostgreSQL 15 with TimescaleDB and
 Redis 7 for the verified stack. The worker needs Redis 6.2+ for BLMOVE.
+The verified Python runtime pins OpenTelemetry API to `1.46.1` in
+`requirements.txt` and `pyproject.toml` for FastAPI request handling.
 
 ```powershell
 py -3.12 -m venv .venv
@@ -26,14 +28,19 @@ service use the same existing key pepper. Only trusted operators and the API
 need the registration token. Set an explicit ingestion endpoint in the SDK and
 use HTTPS outside loopback development.
 
-1. Start the database and Redis. For a new database, run
+1. Start PostgreSQL and Redis with loopback-only host publication for local use.
+   Keep Redis data in a persistent volume with an explicit persistence policy
+   and `maxmemory-policy noeviction`. For a new database, run
    `.venv\Scripts\python.exe setup_database.py`. Upgrade an existing database
    using the reviewed procedure below.
 2. Start the API with
    `.venv\Scripts\python.exe -m uvicorn dbapi:app --host 127.0.0.1 --port 8002`.
 3. Start ingestion with `npm run start:ingestion` and the worker with
-   `.venv\Scripts\python.exe worker_auditor.py`. Run one worker per deployment.
-4. Start the local dashboard with `npm --prefix guardrail-dashboard run dev`.
+   `.venv\Scripts\python.exe worker_auditor.py`. Ingestion binds to
+   `127.0.0.1` by default. Set `INGESTION_HOST` explicitly if your self-hosted
+   deployment needs another interface. Run one worker per deployment.
+4. Start the local dashboard with
+   `npm --prefix guardrail-dashboard run dev -- --host 127.0.0.1 --port 5173 --strictPort`.
    The local Vite proxy forwards `/api` to `127.0.0.1:8002`.
 5. Follow the [CLI registration steps](README.md#register-a-model) in the
    developer project. Keep the telemetry key in the application's secret store
@@ -59,9 +66,13 @@ legacy demonstration. Use the production initializer for release evidence.
 
 Record model, reference and background hashes, fitted preprocessing, feature
 and prediction representation, window grouping, runtime and metric semantics.
-Compare the SHAP contract between reference windows and live batches. Keep
-reference data and generated distributions private. The release gate requires
-certified candidates for all three evaluation models.
+Compare the SHAP contract between reference windows and live batches.
+Permutation-based SHAP measurements can vary between independent calculations
+with identical fitted artifacts and reference inputs. Restoring a reviewed
+baseline preserves that calibration. Live SHAP measurements still use
+permutation sampling. Deterministic reproducibility and calibration uncertainty
+remain follow-up work. Keep reference data and generated distributions private.
+The release gate requires certified candidates for all three evaluation models.
 
 Baseline JSON retains numerical reference observations in source row order.
 Values at the same array position can preserve relationships between features.

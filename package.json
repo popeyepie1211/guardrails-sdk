@@ -1,7 +1,7 @@
 {
   "name": "guardrails-sdk",
   "version": "1.0.0",
-  "description": "Client SDK for Guardrails hosted vitals ingestion and explainability.",
+  "description": "Telemetry SDK and registration CLI for self-hosted GuardRailsAI model monitoring.",
   "author": "Guardrails Team",
   "license": "ISC",
   "repository": {
@@ -60,6 +60,7 @@
   "files": [
     "dist/",
     "bin/",
-    "README.md"
+    "README.md",
+    "THIRD_PARTY_NOTICES.txt"
   ]
 }
